@@ -1,7 +1,7 @@
 #include "gesture_inference.h"
 #include "Service/DualPrint.h"
 #include "Service/EventBus.h"
-#include "tensorflow/lite/micro/all_ops_resolver.h"
+#include "tensorflow/lite/micro/micro_mutable_op_resolver.h"
 #include "tensorflow/lite/micro/micro_error_reporter.h"
 #include "tensorflow/lite/micro/micro_interpreter.h"
 #include "tensorflow/lite/schema/schema_generated.h"
@@ -183,7 +183,25 @@ void inference_init()
                           (unsigned)(kTensorArenaSize / 1024), in_psram ? "PSRAM" : "internal");
     }
 
-    static tflite::AllOpsResolver resolver;
+    // Register only operators used by gesture_model_tflite. This keeps the
+    // firmware small enough for the configured OTA application partitions.
+    static tflite::MicroMutableOpResolver<8> resolver;
+    static const bool resolver_ready = []()
+    {
+        return resolver.AddExpandDims() == kTfLiteOk &&
+               resolver.AddConv2D() == kTfLiteOk &&
+               resolver.AddMul() == kTfLiteOk &&
+               resolver.AddAdd() == kTfLiteOk &&
+               resolver.AddReshape() == kTfLiteOk &&
+               resolver.AddMaxPool2D() == kTfLiteOk &&
+               resolver.AddFullyConnected() == kTfLiteOk &&
+               resolver.AddSoftmax() == kTfLiteOk;
+    }();
+    if (!resolver_ready)
+    {
+        DualSerial.println("[CNN] Operator registration failed");
+        return;
+    }
     static tflite::MicroInterpreter static_interpreter(
         model, resolver, tensor_arena, kTensorArenaSize, &error_reporter);
     interpreter = &static_interpreter;

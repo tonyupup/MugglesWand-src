@@ -2,9 +2,8 @@
     MAX17048电池监测芯片功能实现
 */
 #include "HAL.h"
+#include "../Config.h"
 #include <Arduino.h>
-#include "Config.h"
-
 #include <SparkFun_MAX1704x_Fuel_Gauge_Arduino_Library.h>
 
 SFE_MAX1704X lipo(MAX1704X_MAX17048); // Create a MAX17048

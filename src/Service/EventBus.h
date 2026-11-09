@@ -1,5 +1,6 @@
 #pragma once
 #include <Arduino.h>
+#include <type_traits>
 
 // ============================================================
 // 事件总线 — 系统全局事件的发布/订阅机制
@@ -76,6 +77,8 @@ union EventParam
     // 注意：int32_t 在 ESP32-S3（xtensa）上就是 int，因此不能再单独提供
     // EventParam(int) 重载——两者签名完全相同，会构成重定义错误。
     EventParam(int32_t val) : i32(val) {}
+    template <typename T, typename std::enable_if<std::is_integral<T>::value && !std::is_same<T, int32_t>::value, int>::type = 0>
+    EventParam(T val) : i32(static_cast<int32_t>(val)) {}
     EventParam(float val) : f32(val) {}
     EventParam() : i32(0) {} // 默认构造
 };
@@ -122,5 +125,5 @@ public:
     /// @param param1  事件参数1（语义由事件约定）
     /// @param param2  事件参数2（语义由事件约定）
     /// @return true 至少成功投递到一个订阅者，false 无订阅者或失败
-    static bool publish(EventID eventId, EventParam param1 = 0, EventParam param2 = 0);
+    static bool publish(EventID eventId, EventParam param1 = EventParam{}, EventParam param2 = EventParam{});
 };
