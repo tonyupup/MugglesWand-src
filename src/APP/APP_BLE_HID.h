@@ -54,6 +54,10 @@ void APP_ble_volume_mode_enter_mqtt_only(void);
 /// @brief 退出音量模式：熄灭指示灯并恢复 IMU 数据流为 mux 2（手势训练）
 void APP_ble_volume_mode_exit(void);
 
+/// @brief 切换音量模式：已进入则退出，未进入则进入
+/// @return 切换后是否处于音量模式
+bool APP_ble_volume_toggle(void);
+
 /// @brief 当前是否处于"仅 MQTT"音量模式（BLE HID 输出被静音）
 bool APP_ble_volume_ble_muted(void);
 
@@ -73,6 +77,7 @@ bool APP_ble_knob_execute(const char *parameter);
  *  - 死区过滤，防止静止漂移
  *  - 累积旋转角度，每超过 1.5° 阈值折算为一格
  *  - 限速后通过 EVENT_VOLUME_STEP 发布步进结果
+ *  - 静置超过 kVolumeIdleExitMs 自动退出音量模式
  *
  * 本函数不再直接发送 BLE HID 报文：BLE 与 MQTT 都是该事件的订阅者，
  * 因此未连接蓝牙时步进仍然可以被 MQTT 发布出去。

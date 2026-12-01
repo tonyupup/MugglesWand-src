@@ -11,6 +11,7 @@
 #include "DualPrint.h"
 #include "EventBus.h"
 #include "APP/GestureBinding.h"
+#include "APP/APP.h" // mode 命令：查询/切换鼠标、音量、POV 等模态
 #include "APP/APP_EspNow.h"
 #include "APP/APP_HomeAssistant.h"
 #include "APP/APP_POV.h" // pov 命令的图案清单由 APP 层输出
@@ -49,6 +50,7 @@ static void console_print_help()
     DualSerial.println("stop           - Stop IMU task and cut off data output");
     DualSerial.println("gesture <id>   - Simulate gesture detection event with specified ID");
     DualSerial.println("pov [id] [rev] - Set POV pattern params (type 'pov' for usage)");
+    DualSerial.println("mode           - Show/switch modes (mouse, volume, pov; 'mode off' exits all)");
     DualSerial.println("map            - Configure gesture mappings (type 'map' for usage)");
     DualSerial.println("config         - Configure AP/BLE/WiFi/MQTT (type 'config' for usage)");
     DualSerial.println("ha             - Show Home Assistant/MQTT status");
@@ -118,6 +120,13 @@ static void console_parse(char *cmd)
     if (match_command_name(cmd, "ha", &ha_arguments))
     {
         APP_HomeAssistant_console(ha_arguments);
+        return;
+    }
+
+    const char *mode_arguments = nullptr;
+    if (match_command_name(cmd, "mode", &mode_arguments))
+    {
+        APP_mode_console(mode_arguments);
         return;
     }
 

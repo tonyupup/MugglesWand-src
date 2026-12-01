@@ -4,3 +4,8 @@
 .vscode/launch.json
 .vscode/ipch
 AGENTS.md
+
+# 构建产物 / 生成的索引，不入库
+compile_commands.json
+build.log
+upload.log

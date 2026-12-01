@@ -235,12 +235,21 @@ namespace
     // Prevents oscillation around a step threshold when rotation changes direction.
     constexpr float kVolumeHysteresis = 0.0003f;
 
+    // 静置自动退出：进入音量模式后，若连续这么久没有任何一次有效的
+    // 步进输出，就自动回到手势识别模式。
+    // 旋钮模式只需要"调音量那几秒"，长时间挂在 mux 4 会一直占用 IMU 数据流，
+    // 手势识别也跟着停摆。给一个足够宽松的窗口，避免调音途中被踢出。
+    constexpr uint32_t kVolumeIdleExitMs = 20000;
+
     // Volume mode receives corrected absolute angle through IMU mux 4.
     bool volume_mode = false;
 
     // volume app（仅 MQTT）专用：true 时仍计算步进并发布 EVENT_VOLUME_STEP，
     // 但不向 BLE HID 发送媒体键，用于没有连接蓝牙主机、只发 MQTT 的场景。
     bool volume_ble_muted = false;
+
+    // 最近一次产生步进的时刻，用于静置自动退出
+    uint32_t volume_last_step_ms = 0;
 
 } // namespace
 
@@ -250,6 +259,7 @@ void APP_ble_volume_mode_enter(void)
         return;
 
     volume_mode = true;
+    volume_last_step_ms = millis();
     APP_Lumos_on(CRGB::Red); // Red indicates volume mode.
     DualSerial.println("[APP] Volume mode enabled");
     EventBus::publish(EVENT_IMU_SET_MUX, 4);
@@ -274,6 +284,20 @@ void APP_ble_volume_mode_exit(void)
     EventBus::publish(EVENT_IMU_SET_MUX, 2);
 }
 
+bool APP_ble_volume_toggle(void)
+{
+    if (volume_mode)
+    {
+        APP_ble_volume_mode_exit();
+        DualSerial.println("[APP] Volume mode toggled off");
+        return false;
+    }
+
+    APP_ble_volume_mode_enter();
+    DualSerial.println("[APP] Volume mode toggled on");
+    return true;
+}
+
 bool APP_ble_volume_in_mode(void)
 {
     return volume_mode;
@@ -287,7 +311,10 @@ bool APP_ble_volume_ble_muted(void)
 bool APP_ble_knob_execute(const char *parameter)
 {
     (void)parameter; // Volume knob mode has no gesture-mapping parameter.
-    APP_ble_volume_mode_enter();
+
+    // 同一个手势重复触发即退出：进入音量模式的手势再甩一次就关掉，
+    // 这是除按钮之外最自然的退出方式（不需要额外记忆其它手势）。
+    APP_ble_volume_toggle();
     return true;
 }
 
@@ -302,13 +329,25 @@ void APP_ble_volume_knob(float angle_deg)
     static uint32_t last_send_ms = 0;
 
     uint32_t now_ms = millis();
+
     if (!initialized)
     {
         last_raw_angle = angle_deg;
         smooth_delta = 0.0f;
         accumulator = 0.0f;
         last_send_ms = now_ms;
+        volume_last_step_ms = now_ms;
         initialized = true;
+        return;
+    }
+
+    // 静置自动退出：长时间没有有效步进就回到手势识别。
+    // 放在幅度判断之前，保证完全静止时也能按时退出。
+    if (now_ms - volume_last_step_ms >= kVolumeIdleExitMs)
+    {
+        DualSerial.printf("[APP] Volume mode idle for %us, auto exit\n",
+                          (unsigned)((now_ms - volume_last_step_ms) / 1000));
+        APP_ble_volume_mode_exit();
         return;
     }
 
@@ -330,6 +369,10 @@ void APP_ble_volume_knob(float angle_deg)
 
     if (fabsf(smooth_delta) < kVolumeDeadzone)
         smooth_delta = 0.0f;
+
+    // 有实际旋转动作就刷新静置计时，避免正在调音量时被超时踢出
+    if (fabsf(raw_delta) > kVolumeDeadzone)
+        volume_last_step_ms = now_ms;
 
     accumulator += smooth_delta;
     if ((now_ms - last_send_ms) < kVolumeSendIntervalMs)

@@ -6,9 +6,79 @@
 #include "APP_POV.h"
 #include "GestureBinding.h"
 #include "OPT_WandHeater.h"
+#include "Service/DualPrint.h"
 #include "Service/EventBus.h"
 
+#include <ctype.h>
+#include <string.h>
+
 QueueHandle_t app_queue = NULL;
+
+namespace
+{
+
+    // 退出所有已激活的模态，回到手势识别（mux 2）。
+    // 按键单击和 `mode off` 共用这一份实现，避免两处状态判断漂移。
+    bool exit_all_modes(void)
+    {
+        bool any = false;
+
+        if (APP_ble_mouse_in_mode())
+        {
+            APP_ble_mouse_mode_exit();
+            any = true;
+        }
+        if (APP_ble_volume_in_mode())
+        {
+            APP_ble_volume_mode_exit();
+            any = true;
+        }
+        if (APP_POV_in_mode())
+        {
+            APP_POV_mode_exit();
+            any = true;
+        }
+
+        return any;
+    }
+
+    void print_mode_usage(void)
+    {
+        DualSerial.println("Modes:");
+        DualSerial.println("  mode            - Show active modes");
+        DualSerial.println("  mode off        - Exit all modes (same as single click)");
+        DualSerial.println("  mode volume     - Enter volume knob mode (BLE + MQTT)");
+        DualSerial.println("  mode mqtt       - Enter volume knob mode (MQTT only, BLE HID muted)");
+        DualSerial.println("  mode mouse      - Enter mouse mode");
+        DualSerial.println("  mode pov        - Enter POV mode");
+    }
+
+    void print_active_modes(void)
+    {
+        bool any = false;
+
+        if (APP_ble_mouse_in_mode())
+        {
+            DualSerial.println("  mouse  : on");
+            any = true;
+        }
+        if (APP_ble_volume_in_mode())
+        {
+            DualSerial.printf("  volume : on%s\n",
+                              APP_ble_volume_ble_muted() ? " (MQTT only)" : "");
+            any = true;
+        }
+        if (APP_POV_in_mode())
+        {
+            DualSerial.println("  pov    : on");
+            any = true;
+        }
+
+        if (!any)
+            DualSerial.println("  (none, gesture recognition active)");
+    }
+
+} // namespace
 
 static void app_task(void *pvParameters)
 {
@@ -28,12 +98,7 @@ static void app_task(void *pvParameters)
                 if (1 == event.param1.i32)
                 {
                     // 单击退出当前所有开启的模式（与各模块的模式状态保持一致）
-                    if (APP_ble_mouse_in_mode())
-                        APP_ble_mouse_mode_exit();
-                    if (APP_ble_volume_in_mode())
-                        APP_ble_volume_mode_exit();
-                    if (APP_POV_in_mode())
-                        APP_POV_mode_exit();
+                    exit_all_modes();
                 }
                 break;
 
@@ -102,4 +167,68 @@ void APP_init()
         2,
         NULL,
         1);
+}
+
+void APP_mode_console(const char *args)
+{
+    const char *cursor = args == nullptr ? "" : args;
+    while (*cursor == ' ' || *cursor == '\t')
+        ++cursor;
+
+    // 无参数：列出当前激活的模式
+    if (*cursor == '\0' || *cursor == '\r' || *cursor == '\n')
+    {
+        print_active_modes();
+        return;
+    }
+
+    char word[16] = {};
+    size_t length = 0;
+    while (cursor[length] != '\0' && !isspace((unsigned char)cursor[length]) &&
+           length + 1 < sizeof(word))
+    {
+        word[length] = (char)tolower((unsigned char)cursor[length]);
+        ++length;
+    }
+    word[length] = '\0';
+
+    if (strcmp(word, "off") == 0)
+    {
+        if (exit_all_modes())
+            DualSerial.println("[APP] All modes cleared");
+        else
+            DualSerial.println("[APP] No active mode");
+        return;
+    }
+
+    if (strcmp(word, "volume") == 0)
+    {
+        exit_all_modes();
+        APP_ble_volume_mode_enter();
+        return;
+    }
+
+    if (strcmp(word, "mqtt") == 0)
+    {
+        exit_all_modes();
+        APP_ble_volume_mode_enter_mqtt_only();
+        return;
+    }
+
+    if (strcmp(word, "mouse") == 0)
+    {
+        exit_all_modes();
+        APP_ble_mouse_mode_enter();
+        return;
+    }
+
+    if (strcmp(word, "pov") == 0)
+    {
+        exit_all_modes();
+        APP_POV_mode_enter();
+        return;
+    }
+
+    DualSerial.printf("Unknown mode: %s\n", word);
+    print_mode_usage();
 }
