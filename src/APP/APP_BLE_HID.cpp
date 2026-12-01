@@ -238,6 +238,10 @@ namespace
     // Volume mode receives corrected absolute angle through IMU mux 4.
     bool volume_mode = false;
 
+    // volume app（仅 MQTT）专用：true 时仍计算步进并发布 EVENT_VOLUME_STEP，
+    // 但不向 BLE HID 发送媒体键，用于没有连接蓝牙主机、只发 MQTT 的场景。
+    bool volume_ble_muted = false;
+
 } // namespace
 
 void APP_ble_volume_mode_enter(void)
@@ -251,12 +255,20 @@ void APP_ble_volume_mode_enter(void)
     EventBus::publish(EVENT_IMU_SET_MUX, 4);
 }
 
+void APP_ble_volume_mode_enter_mqtt_only(void)
+{
+    APP_ble_volume_mode_enter();
+    volume_ble_muted = true;
+    DualSerial.println("[APP] Volume mode (MQTT only, BLE HID muted)");
+}
+
 void APP_ble_volume_mode_exit(void)
 {
     if (!volume_mode)
         return;
 
     volume_mode = false;
+    volume_ble_muted = false;
     APP_Lumos_off();
     DualSerial.println("[APP] Volume mode disabled");
     EventBus::publish(EVENT_IMU_SET_MUX, 2);
@@ -265,6 +277,11 @@ void APP_ble_volume_mode_exit(void)
 bool APP_ble_volume_in_mode(void)
 {
     return volume_mode;
+}
+
+bool APP_ble_volume_ble_muted(void)
+{
+    return volume_ble_muted;
 }
 
 bool APP_ble_knob_execute(const char *parameter)
@@ -277,7 +294,7 @@ bool APP_ble_knob_execute(const char *parameter)
 void APP_ble_volume_knob(float angle_deg)
 {
     // State is shared across 100 Hz calls to convert incremental rotation into
-    // discrete media-volume reports.
+    // discrete volume steps.
     static float last_raw_angle = 0.0f;
     static bool initialized = false;
     static float smooth_delta = 0.0f;
@@ -318,28 +335,47 @@ void APP_ble_volume_knob(float angle_deg)
     if ((now_ms - last_send_ms) < kVolumeSendIntervalMs)
         return;
 
-    bool sent = false;
+    // 只做"转了几格"的判定，不再直接调用 ble_consumer_send：
+    // 发送通道由 EVENT_VOLUME_STEP 的订阅者决定。这样未连接蓝牙时，
+    // 步进结果依旧可以流向 MQTT（见 APP_HomeAssistant）。
+    int32_t steps = 0;
     while (accumulator >= kVolumeStepAngle)
     {
-        ble_consumer_send(MEDIA_VOLUME_UP);
         accumulator -= kVolumeStepAngle;
-        sent = true;
+        ++steps;
     }
 
     while (accumulator <= -kVolumeStepAngle)
     {
-        ble_consumer_send(MEDIA_VOLUME_DOWN);
         accumulator += kVolumeStepAngle;
-        sent = true;
+        --steps;
     }
 
-    if (sent)
+    if (steps == 0)
+        return;
+
+    last_send_ms = now_ms;
+    if (accumulator > -kVolumeHysteresis &&
+        accumulator < kVolumeHysteresis)
     {
-        last_send_ms = now_ms;
-        if (accumulator > -kVolumeHysteresis &&
-            accumulator < kVolumeHysteresis)
-        {
-            accumulator = 0.0f;
-        }
+        accumulator = 0.0f;
     }
+
+    EventBus::publish(EVENT_VOLUME_STEP,
+                      EventParam((int32_t)steps),
+                      EventParam(angle_deg));
+}
+
+void APP_ble_volume_apply_steps(int32_t steps)
+{
+    if (steps == 0 || volume_ble_muted)
+        return;
+
+    // 快速旋转时 steps 可能一次超过 1 格：逐格发送，主机端才会逐级调整音量。
+    // steps 已被 kVolumeStepAngle 整除得到，实际取值范围很小，这里加个上限防御。
+    const int32_t count = steps > 0 ? steps : -steps;
+    const uint16_t usage = steps > 0 ? MEDIA_VOLUME_UP : MEDIA_VOLUME_DOWN;
+
+    for (int32_t i = 0; i < count && i < 8; ++i)
+        ble_consumer_send(usage);
 }

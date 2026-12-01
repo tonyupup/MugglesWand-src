@@ -4,6 +4,8 @@
 #include "HAL/HAL.h"
 #include "Service/DeviceConfig.h"
 
+#include <esp_coexist.h>
+
 // 全局静态变量管理内部状态
 static String _device_name;
 static bool _is_ble_enabled = false;
@@ -345,6 +347,17 @@ bool ble_toggle(void)
 
         // 1. 初始化 NimBLE 堆栈
         NimBLEDevice::init(_device_name.c_str());
+
+        // BLE 起来前先把共存策略定成"WiFi 优先"。
+        // ESP32-S3 只有一套射频，NimBLE 开始广播/扫描后会与 STA 的
+        // probe/关联抢时隙。默认 BALANCE 策略下 WiFi 扫描容易被 BLE 广播挤掉，
+        // 表现为 WiFi.begin() 反复 status 5 / status 0 却始终认证不上。
+        // 设成 PREFER_WIFI 后，WiFi 建连和扫描优先拿射频，BLE 只在空档发广播。
+        const esp_err_t coex_err = esp_coex_preference_set(ESP_COEX_PREFER_WIFI);
+        if (coex_err != ESP_OK)
+            DualSerial.printf("[BLE] coexist preference set failed (%d)\n", (int)coex_err);
+        else
+            DualSerial.println("[BLE] Coexistence: prefer WiFi");
 
         NimBLEDevice::setSecurityAuth(true, true, true);
 

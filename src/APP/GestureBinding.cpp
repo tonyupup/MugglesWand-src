@@ -112,6 +112,15 @@ namespace
         return is_blank(parameter);
     }
 
+    // volume：只走 MQTT 的音量旋钮，不向 BLE HID 发送媒体键。
+    // 用于没有连接蓝牙主机、只想把旋钮数值发到 Home Assistant / MQTT 的场景。
+    bool APP_volume_execute(const char *parameter)
+    {
+        (void)parameter;
+        APP_ble_volume_mode_enter_mqtt_only();
+        return true;
+    }
+
     void set_default_binding(GestureBinding *bindings, size_t count,
                              size_t index, const char *app,
                              const char *parameter = "")
@@ -152,6 +161,7 @@ namespace
         {"ble_keyboard", APP_ble_keyboard_validate, APP_ble_keyboard_execute, false},
         {"ble_mouse", validate_blank, APP_ble_mouse_execute, true},
         {"ble_knob", validate_blank, APP_ble_knob_execute, true},
+        {"volume", validate_blank, APP_volume_execute, true},
         {"ha", APP_HomeAssistant_validate, APP_HomeAssistant_execute, false},
     };
 
@@ -372,7 +382,7 @@ namespace
         DualSerial.println("  map bind <gesture> <app> [parameter]");
         DualSerial.println("  map clear <gesture>");
         DualSerial.println("  map reset");
-        DualSerial.println("apps: espnow, lumos, pov, ble_keyboard, ble_mouse, ble_knob, ha");
+        DualSerial.println("apps: espnow, lumos, pov, ble_keyboard, ble_mouse, ble_knob, volume, ha");
     }
 
     void print_map_list()

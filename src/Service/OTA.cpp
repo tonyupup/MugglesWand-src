@@ -23,6 +23,15 @@ static size_t ota_total_size = 0; // 本次上传的总字节数（固件 + mult
 /************ OTA IP地址 ************/
 static IPAddress ota_ip;
 
+/************ OTA 运行状态 ************/
+// ota_running：OTA 已被激活（重复 ota 命令只打印提示）
+// ota_serving：OTA 的 WebServer 正在监听（server.stop() 只能调一次）
+static bool ota_running = false;
+static bool ota_serving = false;
+
+// 定义在下方；onOTAEnd 需要在上传结束时恢复网络
+static void OTA_release_impl(void);
+
 /************ OTA回调 ************/
 static void onOTAStart()
 {
@@ -67,11 +76,52 @@ static void onOTAEnd(bool success)
     {
         DualSerial.println("[OTA] update finished successfully!");
         ota_progress_pct = 100; // 确保进度条显示完成状态
+
+        // 上传成功但固件不会立即切换：OTA 期间 network_suspend() 停掉的
+        // WiFi/Web 必须在这里拉回来，否则设备要等到下一次重启才恢复联网。
+        OTA_release_impl();
     }
     else
     {
         DualSerial.println("[OTA] update failed!");
+
+        // 失败后设备继续跑旧固件，网络同样需要恢复，
+        // 否则 wifi/ap 命令全部失效、MQTT 永远离线，只能靠重启。
+        OTA_release_impl();
     }
+}
+
+static void OTA_release_impl(void)
+{
+    if (!ota_running)
+        return;
+
+    ota_running = false;
+
+    if (ota_serving)
+    {
+        ota_serving = false;
+        server.stop();
+    }
+
+    // 释放 OTA 占用的 SoftAP，把射频交还给 network 模块。
+    // 注意：BLE 运行期间不要降到 WIFI_OFF（会破坏 WiFi/BLE 共存并重启），
+    // network_resume() 内部的 update_rf_state() 会切到正确模式。
+    WiFi.softAPdisconnect(true);
+
+    network_resume();
+
+    DualSerial.println("[OTA] OTA mode released, network restored");
+}
+
+void OTA_release(void)
+{
+    OTA_release_impl();
+}
+
+bool OTA_is_running(void)
+{
+    return ota_running;
 }
 
 /************ OTA循环 ************/
@@ -79,8 +129,11 @@ static void OTA_loop(void *param)
 {
     while (1)
     {
-        server.handleClient();
-        ElegantOTA.loop();
+        if (ota_serving)
+        {
+            server.handleClient();
+            ElegantOTA.loop();
+        }
         vTaskDelay(10);
     }
 }
@@ -97,10 +150,9 @@ void OTA_begin()
     char ap_password[64];
     device_config_get_ap(ap_ssid, sizeof(ap_ssid), ap_password, sizeof(ap_password));
 
-    static bool ota_running = false;
     if (ota_running)
     {
-        DualSerial.println("[OTA] Already running");
+        DualSerial.println("[OTA] Already running (send `ota` again to exit)");
         DualSerial.print("[OTA] SSID: ");
         DualSerial.println(ap_ssid);
         DualSerial.print("[OTA] Password: ");
@@ -142,18 +194,25 @@ void OTA_begin()
     ElegantOTA.onEnd(onOTAEnd);
 
     server.begin();
+    ota_serving = true;
 
     DualSerial.println("[OTA] HTTP Server Started");
     DualSerial.println("[OTA] Open browser: http://192.168.4.1/update");
 
     HAL::ws2812_set_overlay(new AnimBreathe()); // OTA启动时显示呼吸动画，表示等待上传固件
 
-    xTaskCreatePinnedToCore(
-        OTA_loop,
-        "OTA_loop",
-        4096,
-        NULL,
-        4,
-        NULL,
-        0);
+    // OTA_loop 只在第一次进入 OTA 时创建：重复调用 OTA_begin 不应再起一个任务
+    static bool ota_task_started = false;
+    if (!ota_task_started)
+    {
+        ota_task_started = true;
+        xTaskCreatePinnedToCore(
+            OTA_loop,
+            "OTA_loop",
+            4096,
+            NULL,
+            4,
+            NULL,
+            0);
+    }
 }

@@ -125,7 +125,17 @@ static void system_service_task(void *param)
                 break;
 
             case EVENT_SYS_OTA:
-                OTA_begin();
+                // 第二次 ota 命令用于退出 OTA 模式并恢复网络：
+                // OTA 期间 WiFi 被 network_suspend() 接管，若不提供退出口，
+                // 设备只能靠重启才能回到 STA/MQTT 工作状态。
+                if (OTA_is_running())
+                {
+                    OTA_release();
+                }
+                else
+                {
+                    OTA_begin();
+                }
                 break;
 
             case EVENT_SYS_BLE:

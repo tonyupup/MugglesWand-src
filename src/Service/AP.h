@@ -34,6 +34,21 @@ void network_handle_sta_disconnected(void);
 // OTA 接管网络前调用：停止 Web/TCP/mDNS/AP/STA/ESP-NOW
 void network_suspend(void);
 
+// OTA 放弃接管后调用（上传失败 / 超时 / 用户退出）：
+// 重新协商射频模式并恢复 Web/TCP/mDNS 服务。
+// 注意：network_suspend() 会把 s_network_suspended 置 true 且没有任何其它
+// 路径会清零，若不在 OTA 结束后调用本函数，网络会一直处于悬停状态
+// （wifi/ap/espnow 命令全部被忽略、MQTT 永远离线），只能靠重启恢复。
+void network_resume(void);
+
+// 网络是否处于 OTA 悬停状态
+bool network_is_suspended(void);
+
+// BLE 启动后调用：此后禁止把 WiFi 射频降到 WIFI_MODE_NULL。
+// ESP32-S3 上 NimBLE 与 WiFi 共用射频，BLE 运行期间 WiFi.mode(WIFI_OFF)
+// 会破坏共存状态机并导致设备重启。
+void network_lock_rf(void);
+
 // mDNS 主机名（STA 模式由 BLE 名称 + MAC 后缀生成；未启动时为空串）
 const char *network_get_mdns_hostname(void);
 

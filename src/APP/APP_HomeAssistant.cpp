@@ -51,11 +51,21 @@ namespace
         char name[kEventNameMax + 1];
     };
 
+    // 音量旋钮步进在 ha_task 内排空后转成 MQTT 消息。用独立小队列而不是复用
+    // s_outbox，因为两者载荷完全不同；深度与 kOutboxDepth 一致即可：
+    // APP 侧已按 kVolumeSendIntervalMs 限速，最坏情况是旋转期间持续产生步进。
+    struct VolumeEvent
+    {
+        int32_t steps;
+        float angle_deg;
+    };
+
     WiFiClient s_wifi_client;
     PubSubClient s_mqtt(s_wifi_client);
 
     QueueHandle_t s_outbox = nullptr;
     QueueHandle_t s_ctrl_queue = nullptr;
+    QueueHandle_t s_volume_queue = nullptr;
 
     volatile bool s_mqtt_connected = false;
     bool s_enabled = false;
@@ -84,6 +94,7 @@ namespace
     char s_event_topic[kTopicSize];
     char s_gesture_topic[kTopicSize];
     char s_battery_topic[kTopicSize];
+    char s_volume_topic[kTopicSize];
     char s_device_name[30];
 
     bool is_valid_event_name(const char *value)
@@ -142,12 +153,22 @@ namespace
 
     void clear_outbox(void)
     {
-        if (s_outbox == nullptr)
-            return;
-
-        HaEvent event;
-        while (xQueueReceive(s_outbox, &event, 0) == pdPASS)
+        if (s_outbox != nullptr)
         {
+            HaEvent event;
+            while (xQueueReceive(s_outbox, &event, 0) == pdPASS)
+            {
+            }
+        }
+
+        // 音量步进在 MQTT 离线时同样失效（PubSubClient 的 publish 依赖已建立的连接），
+        // 一起清掉，避免重连后把断连期间的陈旧步进一次性刷给 HA。
+        if (s_volume_queue != nullptr)
+        {
+            VolumeEvent volume;
+            while (xQueueReceive(s_volume_queue, &volume, 0) == pdPASS)
+            {
+            }
         }
     }
 
@@ -235,6 +256,47 @@ namespace
                      "homeassistant/binary_sensor/%s/charging/config", s_node_id);
             publish_json(topic, document);
         }
+    }
+
+    // 音量旋钮实体：state 为当前修正角度，JSON 里附带最近一次的步进方向与步数。
+    // 不依赖 BLE：旋钮模式只由 IMU mux 4 驱动，MQTT 通道独立成立。
+    void publish_volume_discovery(void)
+    {
+        char topic[kTopicSize];
+        char unique_id[kNodeIdSize + 16];
+
+        JsonDocument document;
+        document["name"] = "Volume Knob";
+        snprintf(unique_id, sizeof(unique_id), "%s_volume", s_node_id);
+        document["unique_id"] = unique_id;
+        document["state_topic"] = s_volume_topic;
+        document["value_template"] = "{{ value_json.angle | round(1) }}";
+        document["unit_of_measurement"] = "\u00b0";
+        document["state_class"] = "measurement";
+        document["icon"] = "mdi:rotate-right";
+        document["availability_topic"] = s_availability_topic;
+        document["payload_available"] = "online";
+        document["payload_not_available"] = "offline";
+        add_device_block(document);
+
+        snprintf(topic, sizeof(topic),
+                 "homeassistant/sensor/%s/volume/config", s_node_id);
+        publish_json(topic, document);
+    }
+
+    void publish_volume(int32_t steps, float angle_deg)
+    {
+        char payload[96];
+        const int length = snprintf(
+            payload, sizeof(payload),
+            "{\"angle\":%.1f,\"steps\":%ld,\"direction\":\"%s\"}",
+            angle_deg, (long)steps, steps > 0 ? "up" : "down");
+
+        if (length <= 0 || length >= (int)sizeof(payload))
+            return;
+
+        // 不保留（retained=false）：这是旋转事件流，不是设备状态快照。
+        s_mqtt.publish(s_volume_topic, payload, false);
     }
 
     // 重新发布全部 retained 发现配置：
@@ -339,6 +401,7 @@ namespace
         }
 
         publish_battery_discovery();
+        publish_volume_discovery();
 
         s_ha_signature = ha_binding_signature();
         s_ha_signature_valid = true;
@@ -561,6 +624,13 @@ namespace
                 publish_event(event.name);
             }
 
+            VolumeEvent volume;
+            while (s_volume_queue != nullptr &&
+                   xQueueReceive(s_volume_queue, &volume, 0) == pdPASS)
+            {
+                publish_volume(volume.steps, volume.angle_deg);
+            }
+
             if (s_battery_dirty || s_last_battery_ms == 0 ||
                 millis() - s_last_battery_ms >= kBatteryIntervalMs)
             {
@@ -577,6 +647,14 @@ namespace
 
 void APP_HomeAssistant_init(void)
 {
+    // 音量队列先于任何 "是否配置了 MQTT" 的判断创建并订阅：
+    // 音量旋钮模式本身与 MQTT 无关，未配置网络时事件只是被丢弃，
+    // 不应该让旋钮逻辑因为 HA 未启用而失去观测通道。
+    if (s_volume_queue == nullptr)
+        s_volume_queue = xQueueCreate(kOutboxDepth, sizeof(VolumeEvent));
+    if (s_volume_queue != nullptr)
+        EventBus::subscribe(EVENT_VOLUME_STEP, s_volume_queue);
+
     DeviceMqttConfig mqtt;
     device_config_get_mqtt(&mqtt);
 
@@ -624,6 +702,7 @@ void APP_HomeAssistant_init(void)
     snprintf(s_event_topic, sizeof(s_event_topic), "%s/event", s_base_topic);
     snprintf(s_gesture_topic, sizeof(s_gesture_topic), "%s/gesture", s_base_topic);
     snprintf(s_battery_topic, sizeof(s_battery_topic), "%s/battery", s_base_topic);
+    snprintf(s_volume_topic, sizeof(s_volume_topic), "%s/volume", s_base_topic);
 
     s_outbox = xQueueCreate(kOutboxDepth, sizeof(HaEvent));
     s_ctrl_queue = xQueueCreate(8, sizeof(SystemEvent));
@@ -653,6 +732,21 @@ void APP_HomeAssistant_init(void)
         DualSerial.println("[HA] Failed to create task; HA disabled");
         return;
     }
+}
+
+void APP_HomeAssistant_volume_feed(int32_t steps, float angle_deg)
+{
+    if (steps == 0 || s_volume_queue == nullptr)
+        return;
+
+    VolumeEvent event = {steps, angle_deg};
+    if (xQueueSend(s_volume_queue, &event, 0) == pdPASS)
+        return;
+
+    // 队列满说明消费者跟不上（MQTT 拥塞）：丢掉最旧的一步，保住最新角度
+    VolumeEvent dropped;
+    xQueueReceive(s_volume_queue, &dropped, 0);
+    xQueueSend(s_volume_queue, &event, 0);
 }
 
 bool APP_HomeAssistant_validate(const char *parameter)

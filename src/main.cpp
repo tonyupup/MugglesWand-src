@@ -78,7 +78,7 @@ void setup()
 
   APP_init();
 
-  // 启动手势推理、BLE
+  // 启动手势推理
   EventBus::publish(EVENT_IMU_SET_MUX, 2);
   EventBus::publish(EVENT_SYS_BLE);
 

@@ -21,6 +21,7 @@
 #include <WiFi.h>
 #include <ctype.h>
 #include <esp_heap_caps.h>
+#include <esp_idf_version.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
 #include <string.h>
@@ -55,13 +56,11 @@ static bool s_sta_enabled = false;
 // WiFi.begin() 是否已经调用：用于过滤模式切换产生的早期 disconnect 事件
 static bool s_sta_begin_called = false;
 
-// 上次成功连接的信道缓存：开机从该信道开始扫描，跳过该信道之前的扫描。
-// s_sta_config_uses_cached_channel 表示当前 STA 配置是否使用了缓存信道；
-// 连接失败时回退到从信道 1 开始的全信道扫描。
+// 上次成功连接的记录：仅用于 ESP-NOW 判断当前信道是否可能为 1，
+// 以及启动日志展示。不再作为 WiFi.begin() 的信道参数——写死信道会让
+// 设备在路由器换信道后永久连不上。
 static uint8_t s_cached_channel = 0;
 static bool s_has_cached_channel = false;
-static bool s_sta_config_uses_cached_channel = false;
-static bool s_got_ip_since_begin = false;
 static uint8_t s_cached_failures = 0;
 
 // AP 开启期间暂停 STA 自动重连：APSTA 共用一个射频，SoftAP 信道会跟随 STA。
@@ -71,6 +70,11 @@ static bool s_sta_retry_paused = false;
 
 // OTA 接管网络后置 true；此时忽略 ap/espnow 切换
 static bool s_network_suspended = false;
+
+// BLE 启动后置 true：此后禁止把射频降到 WIFI_MODE_NULL。
+// ESP32-S3 的 WiFi 与 BLE 共用同一套射频/共存状态机，NimBLE 运行期间
+// 反复 WiFi.mode(WIFI_OFF) + WiFi.mode(...) 会触发异常重启。
+static bool s_rf_locked = false;
 
 // 已下发到 WiFi 驱动的 mode：用于 update_rf_state() 幂等保护，避免重复 WiFi.mode()
 static wifi_mode_t s_current_wifi_mode = WIFI_MODE_NULL;
@@ -199,6 +203,15 @@ static void update_rf_state(void)
         {
             s_ap_started = start_softap();
         }
+        return;
+    }
+
+    // 关到 WIFI_MODE_NULL 只允许在 BLE 起来之前做（开机阶段）。
+    // NimBLE 运行期间把射频拆到 OFF 再拉起来会让共存状态机崩溃，
+    // 表现为设备重启。运行时关闭 STA 时保留 STA 子接口，仅断开连接即可。
+    if (want == WIFI_MODE_NULL && s_rf_locked)
+    {
+        DualSerial.println("[Net] RF down-switch to WIFI_OFF skipped (BLE active)");
         return;
     }
 
@@ -539,57 +552,43 @@ void network_init(void)
 
     net_lock();
 
-    s_network_suspended = false;
+    // 标记为"已悬停"，让下面的 network_resume() 走完整的建立路径。
+    // 开机与 OTA 结束后共用同一套射频/服务建立逻辑，避免两处实现漂移。
+    s_network_suspended = true;
     s_sta_configured = device_config_has_wifi();
     s_sta_enabled = s_sta_configured;
     s_got_ip_since_begin = false;
     s_cached_failures = 0;
-
-    WiFi.onEvent(on_wifi_event, ARDUINO_EVENT_WIFI_STA_GOT_IP);
-    WiFi.onEvent(on_wifi_event, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+    // 开机时驱动可能残留上次的 AP/STA 配置（WiFi.persistent(false) 只关持久化，
+    // 不清当前模式）。以驱动真实模式为准，避免 update_rf_state() 的幂等判断
+    // 与实际不符而漏切模式。
+    s_current_wifi_mode = WiFi.getMode();
 
     if (s_sta_configured)
     {
         device_config_get_wifi(s_sta_ssid, sizeof(s_sta_ssid),
                                s_sta_pass, sizeof(s_sta_pass));
-        WiFi.setAutoReconnect(true);
-
-        update_rf_state(); // -> WIFI_STA
         build_mdns_hostname();
-        WiFi.setHostname(s_mdns_hostname);
 
-        s_sta_begin_called = true;
-
-        uint8_t cached_channel = 0;
-        if (device_config_get_wifi_channel(&cached_channel))
-        {
-            s_cached_channel = cached_channel;
-            s_has_cached_channel = true;
-            s_sta_config_uses_cached_channel = true;
-            DualSerial.printf("[Net] STA mode, connecting to \"%s\" (cached ch %u)\n",
-                              s_sta_ssid, (unsigned)cached_channel);
-            WiFi.begin(s_sta_ssid, s_sta_pass, (int32_t)cached_channel);
-        }
-        else
-        {
-            s_has_cached_channel = false;
-            s_sta_config_uses_cached_channel = false;
-            DualSerial.printf("[Net] STA mode, connecting to \"%s\"\n", s_sta_ssid);
-            WiFi.begin(s_sta_ssid, s_sta_pass);
-        }
+        DualSerial.printf("[Net] STA mode, connecting to \"%s\"\n", s_sta_ssid);
     }
     else
     {
-        s_ap_enabled = true;
-        update_rf_state(); // -> WIFI_AP_STA + softAP
-        if (s_ap_started)
-            DualSerial.printf("[Net] No WiFi config, AP started: %s\n",
-                              WiFi.softAPIP().toString().c_str());
-        else
-            DualSerial.println("[Net] No WiFi config, AP failed to start");
+        DualSerial.println("[Net] No WiFi config, AP mode");
     }
 
-    servers_start();
+    net_unlock();
+
+    // 事件回调必须在 WiFi.mode() 之前挂上，否则首个 GOT_IP 可能被漏掉
+    WiFi.onEvent(on_wifi_event, ARDUINO_EVENT_WIFI_STA_GOT_IP);
+    WiFi.onEvent(on_wifi_event, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+
+    // 注意：这里不能再调 WiFi.mode(WIFI_OFF)。
+    // network_resume() 内部已经把 s_current_wifi_mode 重置为 WIFI_MODE_NULL，
+    // update_rf_state() 会按需切到 WIFI_STA / WIFI_AP_STA。
+    // 多切一次 WIFI_OFF 会在 BLE(NimBLE) 已启动的路径上拆装射频，
+    // 触发共存状态机崩溃（设备重启）。
+    network_resume();
 
     if (!s_heap_guard_started)
     {
@@ -597,8 +596,6 @@ void network_init(void)
         xTaskCreatePinnedToCore(ap_heap_guard_task, "ap_heap_guard", 3072,
                                 nullptr, 1, nullptr, 0);
     }
-
-    net_unlock();
 }
 
 bool network_is_sta_configured(void)
@@ -689,26 +686,25 @@ void network_handle_sta_disconnected(void)
         net_unlock();
     }
 
-    // 缓存信道连不上时回退到全信道扫描：
-    //   - 开机后首次连接就失败：立即回退，避免 Arduino 核心再次撞同一个信道
-    //   - 已经成功连接过：连续失败两次再回退，避免路由器短暂抖动就丢弃缓存
-    if (s_sta_config_uses_cached_channel && !s_ap_enabled)
+    // 连接失败后强制回到全信道扫描。
+    // 以前只在"用过缓存信道"时才重扫，但 WiFi.begin(ssid,pass,ch) 失败时
+    // 驱动不一定上报 DISCONNECTED，导致回退分支从未触发、设备卡死在错误信道。
+    // 现在默认就是全信道扫描，这里只在连续失败时重发一次 begin，把驱动
+    // 从卡住的状态里拽出来（比如认证残留、AP 刚重启）。
+    if (!s_ap_enabled && !s_sta_retry_paused)
     {
         if (s_cached_failures < 0xFF)
             ++s_cached_failures;
 
-        const bool fallback = !s_got_ip_since_begin || s_cached_failures >= 2;
-        if (fallback)
+        static uint32_t last_rebegin_ms = 0;
+        const uint32_t now_rebegin = millis();
+        if (s_cached_failures == 3 &&
+            (last_rebegin_ms == 0 || now_rebegin - last_rebegin_ms >= 5000))
         {
-            net_lock();
-            if (!s_ap_enabled)
-            {
-                s_sta_config_uses_cached_channel = false;
-                s_cached_failures = 0;
-                DualSerial.println("[Net] First connect attempt timed out, rescanning");
-                WiFi.begin(s_sta_ssid, s_sta_pass);
-            }
-            net_unlock();
+            last_rebegin_ms = now_rebegin;
+            s_cached_failures = 0;
+            DualSerial.println("[Net] Repeated failures, restarting STA scan");
+            WiFi.begin(s_sta_ssid, s_sta_pass);
         }
     }
 
@@ -760,11 +756,112 @@ void network_suspend(void)
     s_current_wifi_mode = WIFI_MODE_NULL;
     WiFi.disconnect(true);
     WiFi.softAPdisconnect(true);
-    WiFi.mode(WIFI_OFF);
+
+    // BLE 运行期间不能把射频拆到 WIFI_OFF（共存状态机会崩，设备重启）。
+    // 断开 STA + 停 softAP 已经释放了所有链路，OTA 的 WebServer 只需要
+    // 在 AP 模式下工作，这里改用 WIFI_AP 而不是 WIFI_OFF。
+    if (s_rf_locked)
+    {
+        WiFi.mode(WIFI_AP);
+        DualSerial.println("[Net] RF kept at WIFI_AP (BLE active, skip WIFI_OFF)");
+    }
+    else
+    {
+        WiFi.mode(WIFI_OFF);
+    }
 
     DualSerial.println("[Net] Network suspended for OTA");
 
     net_unlock();
+}
+
+// OTA 结束（上传失败/超时/用户放弃）后把网络拉回来。
+// s_network_suspended 只在 network_init() 里清过一次，因此这里必须完整重建：
+// 射频模式、softAP/STA 重连、Web/TCP 服务、mDNS 都要重新走一遍。
+void network_resume(void)
+{
+    net_lock();
+
+    if (!s_network_suspended)
+    {
+        // 已经恢复过：确保服务仍然在线（幂等）
+        servers_start();
+        net_unlock();
+        return;
+    }
+
+    s_network_suspended = false;
+
+    // 恢复配置驱动的运行状态：STA 跟随配置，AP 只在没有 WiFi 配置时打开
+    s_sta_enabled = s_sta_configured;
+    s_sta_retry_paused = false;
+    s_got_ip_since_begin = false;
+    s_cached_failures = 0;
+    s_ap_enabled = !s_sta_configured;
+    s_ap_started = false;
+    // 射频真实模式交给驱动查询，不要假定为 NULL：BLE 运行期间射频可能停在
+    // WIFI_AP（见 network_suspend），写 NULL 会让 update_rf_state() 误判需要
+    // 重新 WiFi.mode()，从而在 NimBLE 运行时拆装射频。
+    s_current_wifi_mode = WiFi.getMode();
+
+    // ESP-NOW 在 suspend() 里已经被 deinit，s_espnow_enabled 一律为 false，
+    // 不能靠它判断"OTA 前是否在跑"。改为恢复成 blocked 状态：只要当前信道
+    // 允许（信道 1 / 无 STA），network_refresh_espnow_gate() 会补启；
+    // 真正是否需要 ESP-NOW 由 APP 层的绑定情况决定。
+    s_espnow_blocked = s_sta_configured;
+
+    update_rf_state();
+
+    if (s_sta_configured)
+    {
+        // 缓存信道只作为"上一次成功时的信道"记录，不再用于 connect 参数。
+        // 原因：WiFi.begin(ssid, pass, channel) 会跳过全信道扫描，只在指定信道
+        // 上 probe + 关联。路由器一旦开了 ACS 自动选信道、或换成 5GHz 热点，
+        // 这个写死的信道就会让设备永久连不上（表现为反复 status 5）。
+        if (!s_has_cached_channel && device_config_get_wifi_channel(&s_cached_channel))
+            s_has_cached_channel = true;
+
+        // mDNS 主机名在 network_init() 里只生成一次；network_resume() 可能
+        // 在某次 OTA 之后单独建立会话，这里补一次，空串时才生成。
+        if (s_mdns_hostname[0] == '\0')
+            build_mdns_hostname();
+
+        WiFi.setAutoReconnect(true);
+        WiFi.setHostname(s_mdns_hostname);
+
+        s_sta_begin_called = true;
+        s_sta_config_uses_cached_channel = false;
+
+        DualSerial.printf("[Net] Network resumed, connecting to \"%s\" (full scan)\n",
+                          s_sta_ssid);
+        WiFi.begin(s_sta_ssid, s_sta_pass);
+    }
+    else if (s_ap_started)
+    {
+        DualSerial.printf("[Net] Network resumed, AP: %s\n",
+                          WiFi.softAPIP().toString().c_str());
+    }
+    else
+    {
+        DualSerial.println("[Net] Network resumed, AP failed to restart");
+    }
+
+    servers_start();
+    network_refresh_espnow_gate();
+
+    net_unlock();
+
+    DualSerial.println("[Net] Network resumed after OTA");
+}
+
+bool network_is_suspended(void)
+{
+    return s_network_suspended;
+}
+
+void network_lock_rf(void)
+{
+    s_rf_locked = true;
 }
 
 // ==================== 3. AP / WiFi STA 控制 ====================
@@ -843,33 +940,33 @@ void wifi_toggle(void)
             s_mdns_started = false;
         }
 
-        // AP 开着时仍保持 APSTA（避免重启 AP）；否则关掉射频或退回 ESP-NOW 所需模式
-        update_rf_state();
-        DualSerial.println("[Net] WiFi STA stopped");
+        // 不能调用 update_rf_state()：它会走 WiFi.mode()，而 BLE(NimBLE) 正在
+        // 运行时反复拆装 STA 子接口会让共存状态机崩溃（表现为设备重启）。
+        // 这里只保留 STA 子接口不动，用 ESP-NOW 的启停来推导是否还需要 STA 模式。
+        // 若当前没有其它模块需要射频（无 AP、无 ESP-NOW），保持现状即可，
+        // 省电收益远小于崩溃风险。
+        DualSerial.println("[Net] WiFi STA stopped (RF mode untouched)");
     }
     else
     {
         s_sta_enabled = true;
+        s_sta_retry_paused = true;
+        WiFi.setAutoReconnect(false);
 
-        if (s_ap_enabled)
-        {
-            // 只发起一次连接：失败后保持暂停自动重连，等 AP 关闭再恢复
-            s_sta_retry_paused = true;
-            WiFi.setAutoReconnect(false);
-            update_rf_state(); // 已是 APSTA，不会重启 AP
-            s_sta_config_uses_cached_channel = false;
-            s_cached_failures = 0;
-            WiFi.begin(s_sta_ssid, s_sta_pass);
-            DualSerial.printf("[Net] WiFi STA enabled (single attempt while AP is on): \"%s\"\n",
-                              s_sta_ssid);
-        }
-        else
-        {
-            s_sta_retry_paused = true; // 统一走 resume：恢复自动重连并发起连接
-            update_rf_state();         // -> WIFI_STA
+        // 同样不调用 WiFi.mode()：STA 子接口在开机时已经建好，
+        // 这里只需要重新发起一次连接。若此前被切成 WIFI_OFF（例如 OTA 结束
+        // 后未恢复），才需要补一次模式切换。
+        if (WiFi.getMode() == WIFI_MODE_NULL)
+            update_rf_state();
+
+        s_sta_config_uses_cached_channel = false;
+        s_cached_failures = 0;
+        WiFi.begin(s_sta_ssid, s_sta_pass);
+        DualSerial.printf("[Net] WiFi STA enabled: \"%s\"\n", s_sta_ssid);
+
+        // 只有在 AP 未开启时才恢复自动重连；AP 开着时扫描会拖走 SoftAP 信道
+        if (!s_ap_enabled)
             sta_retry_resume();
-            DualSerial.printf("[Net] WiFi STA enabled: \"%s\"\n", s_sta_ssid);
-        }
     }
 
     network_refresh_espnow_gate();
@@ -894,7 +991,13 @@ void ap_print(const char *buffer, size_t length)
 }
 
 // ==================== 4. ESP-NOW 模块实现 ====================
-static void OnDataSent(const uint8_t *mac_addr, esp_now_send_status_t status) {}
+// ESP-IDF 5.4 起 esp_now_send_cb_t 的签名改为 (const wifi_tx_info_t*, esp_now_send_status_t)，
+// 旧版为 (const uint8_t *mac_addr, esp_now_send_status_t)，此处按版本兼容。
+#if defined(ESP_IDF_VERSION) && (ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 4, 0))
+static void OnDataSent(const esp_now_send_info_t *tx_info, esp_now_send_status_t status) { (void)tx_info; (void)status; }
+#else
+static void OnDataSent(const uint8_t *mac_addr, esp_now_send_status_t status) { (void)mac_addr; (void)status; }
+#endif
 
 static void start_espnow(void)
 {

@@ -59,6 +59,11 @@ enum EventID
     // --- POV 光绘参数设置事件 ---
     EVENT_POV_SET, // 设置下一次光绘触发的参数, param1: 图案索引 (0~N-1), param2: reverse (1=倒序播放)
 
+    // --- 音量旋钮事件 ---
+    // 语义层只管"这一次转过了 N 格"，谁去发 BLE HID、谁去发 MQTT 由订阅者各自决定。
+    // 这样即使没有连接蓝牙（ble_consumer_send 直接失败返回），数值仍然能被 MQTT 发出去。
+    EVENT_VOLUME_STEP, // 音量旋钮步进, param1: 步数（正=增，负=减）, param2: 当前修正角度(度)
+
 };
 
 // 2. 定义一个可以代表整数或浮点数的联合体
@@ -67,11 +72,16 @@ union EventParam
     int32_t i32;
     float f32;
 
-    // 顺便写两个构造函数，让传参更直接
+    // 这三个构造函数让传参更直接。
+    // 注意：int32_t 在 ESP32-S3（xtensa）上就是 int，因此不能再单独提供
+    // EventParam(int) 重载——两者签名完全相同，会构成重定义错误。
     EventParam(int32_t val) : i32(val) {}
     EventParam(float val) : f32(val) {}
     EventParam() : i32(0) {} // 默认构造
 };
+
+
+
 
 // 3. 定义事件结构体（传递的数据）
 struct SystemEvent

@@ -54,6 +54,13 @@ static void app_task(void *pvParameters)
                 }
                 break;
 
+            case EVENT_VOLUME_STEP:
+                // 音量旋钮步进：BLE 与 MQTT 都订阅该事件，各自判断能否发出。
+                // BLE 未连接时 ble_consumer_send 自己失败返回，不影响 MQTT 通道。
+                APP_ble_volume_apply_steps(event.param1.i32);
+                APP_HomeAssistant_volume_feed(event.param1.i32, event.param2.f32);
+                break;
+
             case EVENT_POV_SET:
                 // 参数设置事件：修改下一次光绘触发时的图案/方向
                 // param1: 图案索引, param2: reverse (0/1)
@@ -78,6 +85,7 @@ void APP_init()
     EventBus::subscribe(EVENT_GESTURE_DETECTED, app_queue);
     EventBus::subscribe(EVENT_BTN_SHORT_PRESS, app_queue);
     EventBus::subscribe(EVENT_IMU_DATA_UPDATED, app_queue);
+    EventBus::subscribe(EVENT_VOLUME_STEP, app_queue);
     EventBus::subscribe(EVENT_POV_SET, app_queue);
     EventBus::subscribe(EVENT_MAP_CHANGED, app_queue);
 
