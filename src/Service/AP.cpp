@@ -859,6 +859,84 @@ bool network_is_suspended(void)
     return s_network_suspended;
 }
 
+// ==================== OTA 的 STA 方式支持 ====================
+// OTA 需要独占 80 端口（它用同步 WebServer，与 AsyncWebServer 冲突），
+// 但只要 STA 链路还在，就完全可以在局域网内升级，不必把设备切成热点。
+
+// OTA 开始前 AP 侧的软热点状态，结束后原样恢复
+static bool s_ota_prev_ap_enabled = false;
+
+bool network_ota_prepare(void)
+{
+    net_lock();
+
+    const bool sta_usable =
+        s_sta_configured && s_sta_enabled && !s_network_suspended &&
+        WiFi.status() == WL_CONNECTED;
+
+    if (!sta_usable)
+    {
+        net_unlock();
+        DualSerial.println("[Net] OTA: no STA link, falling back to SoftAP");
+        return false;
+    }
+
+    // 只停服务，不动射频：80 端口让给 OTA 的 WebServer。
+    // SoftAP 如果也开着，它的 AsyncWebServer 会一起被 servers_stop() 带走，
+    // 记下原状态，OTA 结束后由 network_ota_finish() 还原。
+    s_ota_prev_ap_enabled = s_ap_enabled;
+    servers_stop();
+
+    if (s_mdns_started)
+    {
+        MDNS.end();
+        s_mdns_started = false;
+    }
+
+    net_unlock();
+
+    DualSerial.printf("[Net] OTA over STA, IP %s\n",
+                      WiFi.localIP().toString().c_str());
+    return true;
+}
+
+void network_ota_finish(void)
+{
+    net_lock();
+
+    if (s_network_suspended)
+    {
+        // 不该出现：STA 方式下不会 suspend。保守起见交给 resume 处理。
+        net_unlock();
+        network_resume();
+        return;
+    }
+
+    // STA 未连接时补一次连接（OTA 期间链路可能刚好掉了）
+    if (s_sta_configured && s_sta_enabled &&
+        WiFi.status() != WL_CONNECTED && !s_sta_retry_paused)
+    {
+        WiFi.begin(s_sta_ssid, s_sta_pass);
+    }
+
+    servers_start();
+    start_mdns();
+
+    // 还原 OTA 前就开着的 SoftAP（不动 WiFi 模式，避免 BLE 共存问题）
+    if (s_ota_prev_ap_enabled && !s_ap_started)
+    {
+        s_ap_enabled = true;
+        s_ap_started = start_softap();
+    }
+    s_ota_prev_ap_enabled = false;
+
+    network_refresh_espnow_gate();
+
+    net_unlock();
+
+    DualSerial.println("[Net] Web/TCP services restored after OTA");
+}
+
 void network_lock_rf(void)
 {
     s_rf_locked = true;
