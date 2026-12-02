@@ -8,8 +8,8 @@
  *  - STA 已连接：保留局域网链路，浏览器直接访问设备在路由器上的 IP
  *  - 无可用 STA：回落到独占 SoftAP（192.168.4.1），需人手连到魔杖热点
  *
- * 两种方式都会先释放 AP 侧的 80 端口（AsyncWebServer 与 OTA 的同步
- * WebServer 不能共存），因此 OTA 期间网页控制面板不可用。
+ * 两种方式都会先释放 AP 侧的 80 端口；AP 控制台与 OTA 使用不同的
+ * AsyncWebServer 实例，不能同时监听同一端口，因此 OTA 期间控制面板不可用。
  */
 void OTA_begin();
 

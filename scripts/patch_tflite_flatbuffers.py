@@ -7,12 +7,13 @@ libdeps = Path(env.subst("$PROJECT_LIBDEPS_DIR")) / env.subst("$PIOENV")
 header = libdeps / "TensorFlowLite_ESP32" / "src/third_party/flatbuffers/stl_emulation.h"
 if header.exists():
     source = header.read_text()
-    source = source.replace("  const size_type count_;", "  size_type count_;")
-    source = source.replace(
+    patched = source.replace("  const size_type count_;", "  size_type count_;")
+    patched = patched.replace(
         "    count_ = other.count_;\n  }",
         "    count_ = other.count_;\n    return *this;\n  }",
     )
-    header.write_text(source)
+    if patched != source:
+        header.write_text(patched)
 
 # The project uses TensorFlow Lite for Micro inference only. This unused
 # display driver is incompatible with the ESP-IDF version bundled by Arduino

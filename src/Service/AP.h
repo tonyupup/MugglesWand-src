@@ -35,19 +35,19 @@ void network_handle_sta_disconnected(void);
 void network_suspend(void);
 
 /**
- * @brief OTA 的前置准备：优先保留 STA 链路，只让出 80 端口
+ * @brief OTA 前置准备：优先保留 STA 链路；STA OTA 使用独立端口，不停控制台
  *
  * @return true  = STA 已连接，链路保留，OTA 走局域网（调用方用 localIP）
  *         false = 没有可用 STA，调用方应回落到 network_suspend() + SoftAP
  *
- * @details OTA 用的是同步 WebServer(80)，与 AP 侧的 AsyncWebServer(80) 冲突，
- *          必须先停掉 Web/TCP/mDNS 服务。与 network_suspend() 的区别是：
+ * @details STA OTA 使用 AsyncWebServer(81)，控制台继续在 80 端口服务。
+ *          与 network_suspend() 的区别是：
  *          这里不断开 STA、不切 WiFi 模式，因此设备在路由器上仍然可达，
  *          用户不必手动连到魔杖热点就能打开 OTA 页面。
  */
 bool network_ota_prepare(void);
 
-/// @brief OTA 结束（STA 方式）：重新启动 Web/TCP/mDNS，STA 链路全程未动
+/// @brief OTA 结束（STA 方式）：还原网络状态，STA 链路与控制台全程未动
 void network_ota_finish(void);
 
 // OTA 放弃接管后调用（上传失败 / 超时 / 用户退出）：

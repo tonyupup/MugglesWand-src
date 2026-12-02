@@ -80,7 +80,6 @@ void setup()
 
   // 启动手势推理
   EventBus::publish(EVENT_IMU_SET_MUX, 2);
-  EventBus::publish(EVENT_SYS_BLE);
 
   // 检查IMU和电池状态，如果初始化失败则重启
   if (!imu_ok || !batt_ok)

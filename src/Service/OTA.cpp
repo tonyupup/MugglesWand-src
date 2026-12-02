@@ -9,25 +9,30 @@
 #include "Service/AP.h"
 #include "Service/DeviceConfig.h"
 #include <WiFi.h>
-#include <WebServer.h>
+#include <ESPAsyncWebServer.h>
 #include <ElegantOTA.h>
 
 /************ Web服务器 ************/
-WebServer server(80);
+// Keep the dashboard on port 80 available while OTA runs on its own port.
+static constexpr uint16_t OTA_HTTP_PORT = 81;
+static AsyncWebServer ota_server(OTA_HTTP_PORT);
 
 /************ OTA状态 ************/
 unsigned long ota_progress_millis = 0;
 uint8_t ota_progress_pct = 0;     // OTA 进度百分比（0~100），供 AnimProgress 读取
-static size_t ota_total_size = 0; // 本次上传的总字节数（固件 + multipart 头部开销）
+static size_t ota_total_size = 0; // 本次 POST 请求的总字节数（含 multipart 开销）
 
 /************ OTA IP地址 ************/
 static IPAddress ota_ip;
 
 /************ OTA 运行状态 ************/
 // ota_running：OTA 已被激活（重复 ota 命令只打印提示）
-// ota_serving：OTA 的 WebServer 正在监听（server.stop() 只能调一次）
+// ota_serving：OTA 的异步 HTTP 服务正在监听
 static bool ota_running = false;
 static bool ota_serving = false;
+static volatile bool ota_release_pending = false;
+static unsigned long ota_release_requested_millis = 0;
+static bool ota_routes_registered = false;
 
 // OTA 期间是否保留了 STA 链路。
 //   true  = 走局域网升级：浏览器访问设备在路由器上的 IP
@@ -50,16 +55,9 @@ static void onOTAStart()
 
 static void onOTAProgress(size_t current, size_t final)
 {
-    // 注意：ESP32 核心 WebServer 的 upload.totalSize（即这里的 final）是
-    // “已处理字节数”的累计值，不是固件总大小，不能用来算百分比。
-    // 总量只能取本次 POST 请求的 Content-Length（含约 200 字节 multipart 开销）。
-    (void) final;
-    if (ota_total_size == 0)
-    {
-        int content_length = server.clientContentLength();
-        if (content_length > 0)
-            ota_total_size = (size_t)content_length;
-    }
+    // ElegantOTA 异步模式传入 request->contentLength()，包含 multipart 开销。
+    if (ota_total_size == 0 && final > 0)
+        ota_total_size = final;
 
     if (millis() - ota_progress_millis > 500)
     {
@@ -82,9 +80,10 @@ static void onOTAEnd(bool success)
         DualSerial.println("[OTA] update finished successfully!");
         ota_progress_pct = 100; // 确保进度条显示完成状态
 
-        // 上传成功但固件不会立即切换：OTA 期间 network_suspend() 停掉的
-        // WiFi/Web 必须在这里拉回来，否则设备要等到下一次重启才恢复联网。
-        OTA_release_impl();
+        // 异步 POST 回调在 HTTP 响应发送前触发。延迟停止 OTA server，
+        // 给成功响应留出发送时间，再恢复原网络服务。
+        ota_release_requested_millis = millis();
+        ota_release_pending = true;
     }
     else
     {
@@ -92,7 +91,8 @@ static void onOTAEnd(bool success)
 
         // 失败后设备继续跑旧固件，网络同样需要恢复，
         // 否则 wifi/ap 命令全部失效、MQTT 永远离线，只能靠重启。
-        OTA_release_impl();
+        ota_release_requested_millis = millis();
+        ota_release_pending = true;
     }
 }
 
@@ -102,11 +102,12 @@ static void OTA_release_impl(void)
         return;
 
     ota_running = false;
+    ota_release_pending = false;
 
     if (ota_serving)
     {
         ota_serving = false;
-        server.stop();
+        ota_server.end();
     }
 
     // 释放 OTA 占用的 SoftAP，把射频交还给 network 模块。
@@ -114,7 +115,7 @@ static void OTA_release_impl(void)
     // network_resume() 内部的 update_rf_state() 会切到正确模式。
     if (ota_over_sta)
     {
-        // STA 方式：链路一直没断，只需把 80 端口交还给 AP 侧的 Web 服务。
+        // STA 方式：链路和控制台一直未中断，只需关闭 OTA 的 81 端口服务。
         // 绝不能碰 WiFi 模式，BLE 仍在运行。
         ota_over_sta = false;
         network_ota_finish();
@@ -144,11 +145,12 @@ static void OTA_loop(void *param)
 {
     while (1)
     {
-        if (ota_serving)
+        if (ota_running)
         {
-            server.handleClient();
             ElegantOTA.loop();
         }
+        if (ota_release_pending && millis() - ota_release_requested_millis >= 500)
+            OTA_release_impl();
         vTaskDelay(10);
     }
 }
@@ -170,8 +172,8 @@ void OTA_begin()
         DualSerial.println("[OTA] Already running (send `ota` again to exit)");
         if (ota_over_sta)
         {
-            DualSerial.printf("[OTA] Reachable at: http://%s/update\n",
-                              ota_ip.toString().c_str());
+            DualSerial.printf("[OTA] Reachable at: http://%s:%u/update\n",
+                              ota_ip.toString().c_str(), OTA_HTTP_PORT);
         }
         else
         {
@@ -179,7 +181,7 @@ void OTA_begin()
             DualSerial.println(ap_ssid);
             DualSerial.print("[OTA] Password: ");
             DualSerial.println(ap_password);
-            DualSerial.println("[OTA] Open browser: http://192.168.4.1/update");
+            DualSerial.printf("[OTA] Open browser: http://192.168.4.1:%u/update\n", OTA_HTTP_PORT);
         }
         return;
     }
@@ -188,15 +190,14 @@ void OTA_begin()
     // 优先走 STA：设备已经连上路由器时，直接在同一局域网里升级，
     // 不必断开 WiFi 再让用户手动切到魔杖热点。
     //
-    // 关键前提是端口：AP 侧的 AsyncWebServer 占着 80，而 OTA 用的是另一个
-    // 同步 WebServer(80)，两者不能共存。network_ota_prepare() 只停掉
-    // Web/TCP 服务并释放 80 端口，STA 链路保持不变。
+    // OTA 使用独立的 AsyncWebServer(81)，STA 模式下无需停止 80 端口控制台。
+    // 无 STA 时仍回落到 SoftAP OTA 流程。
     ota_over_sta = network_ota_prepare();
 
     if (ota_over_sta)
     {
         ota_ip = WiFi.localIP();
-        DualSerial.println("[OTA] Keeping STA link, serving on LAN");
+        DualSerial.println("[OTA] Keeping STA link, serving on LAN port 81");
 
         // STA 模式下 BLE 仍在运行，绝不能降到 WIFI_OFF/WIFI_AP：
         // ESP32-S3 的 WiFi 与 NimBLE 共用射频，拆装射频会破坏共存状态机。
@@ -225,29 +226,24 @@ void OTA_begin()
     DualSerial.print("[OTA] IP: ");
     DualSerial.println(ota_ip);
 
-    // 根目录测试。WebServer 的路由表在 stop() 之后仍会保留已注册项，
-    // 反复进出 OTA 时不能重复注册，否则 handler 会叠加。
-    static bool routes_registered = false;
-    if (!routes_registered)
+    // ElegantOTA 会向 OTA server 注册路由，只注册一次；后续会话复用路由表。
+    if (!ota_routes_registered)
     {
-        routes_registered = true;
-        server.on("/", []()
-                  { server.send(200, "text/plain", "ESP32 OTA Ready\nVisit /update"); });
+        ota_routes_registered = true;
+        ota_server.on("/", HTTP_GET, [](AsyncWebServerRequest *request)
+                      { request->send(200, "text/plain", "ESP32 OTA Ready\nVisit /update"); });
+        ElegantOTA.begin(&ota_server);
+        ElegantOTA.onStart(onOTAStart);
+        ElegantOTA.onProgress(onOTAProgress);
+        ElegantOTA.onEnd(onOTAEnd);
     }
 
-    // 启动ElegantOTA
-    ElegantOTA.begin(&server);
-
-    ElegantOTA.onStart(onOTAStart);
-    ElegantOTA.onProgress(onOTAProgress);
-    ElegantOTA.onEnd(onOTAEnd);
-
-    server.begin();
+    ota_server.begin();
     ota_serving = true;
 
     DualSerial.println("[OTA] HTTP Server Started");
-    DualSerial.printf("[OTA] Open browser: http://%s/update\n",
-                      ota_ip.toString().c_str());
+    DualSerial.printf("[OTA] Open browser: http://%s:%u/update\n",
+                      ota_ip.toString().c_str(), OTA_HTTP_PORT);
 
     HAL::ws2812_set_overlay(new AnimBreathe()); // OTA启动时显示呼吸动画，表示等待上传固件
 

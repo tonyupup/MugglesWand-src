@@ -12,7 +12,7 @@
 
 // 创建 ICM42670 实例（LSB 地址 = 0）
 ICM42670 IMU(Wire, 0, 400000);
-int8_t imu_data_mux = -1; // 1=实时输出, 2=推理缓冲区, 3=角速度(鼠标), 4=修正角度(音量), 5=线性加速度(POV), -1=IMU未启动
+int8_t imu_data_mux = -1; // 1=实时输出, 2=推理缓冲区, 3=角速度(鼠标), 4=修正角度(音量), -1=IMU未启动
 TaskHandle_t icm42670p_task_handle = NULL;
 QueueHandle_t icm42670p_queue = NULL;
 SemaphoreHandle_t imu_sem = NULL;
@@ -484,12 +484,11 @@ void event_cb(inv_imu_sensor_event_t *evt)
             EventBus::publish(EVENT_IMU_DATA_UPDATED, valid_gx, valid_gz);
             break;
         case 4:
-            // 模拟旋钮模式
+            // 音量模式同时保留手势缓冲：这样绑定到 ble_knob 的原手势
+            // 可以再次被识别并退出音量模式。
+            addSample(valid_gx, valid_gz, current_sta >= 4 ? 1 : 0);
+            // 音量旋钮使用修正角度
             EventBus::publish(EVENT_IMU_DATA_UPDATED, corrected_angle_deg);
-            break;
-        case 5:
-            // POV 光绘模式：发送剔除重力后的 X-Z 平面线性加速度 (单位 g)。
-            EventBus::publish(EVENT_IMU_DATA_UPDATED, ax_raw - vx, az_raw - vz);
             break;
         }
     }
@@ -554,7 +553,7 @@ void HAL::ICM42670P_stop()
 
 void HAL::ICM42670P_start(int8_t data_mux)
 {
-    if (data_mux != 1 && data_mux != 2 && data_mux != 3 && data_mux != 4 && data_mux != 5)
+    if (data_mux != 1 && data_mux != 2 && data_mux != 3 && data_mux != 4)
     {
         DualSerial.printf("[IMU] invalid parameter %d", data_mux);
         return; // 无效参数，拒绝启动

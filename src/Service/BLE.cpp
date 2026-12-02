@@ -204,10 +204,10 @@ class MyServerCallbacks : public NimBLEServerCallbacks
     void onConnect(NimBLEServer *pServer, NimBLEConnInfo &connInfo) override
     {
         _is_connected = true;
-        // 允许连接后更新参数以优化功耗和速度（可选）
-        // 低延迟连接参数：min=7.5ms, max=12.5ms, latency=0, timeout=1000ms
-        // 为鼠标模式提供 ~80-133Hz 报告速率
-        pServer->updateConnParams(connInfo.getConnHandle(), 6, 10, 0, 100);
+        // 降低 BLE HID 占用共存射频的频率，给 STA Web/MQTT 留出更多 WiFi 时隙。
+        // 请求连接间隔 15–30ms、无从机延迟、监督超时 2s；仍足够日常键鼠输入。
+        // 主机可能协商成不同值，实际参数以连接事件/主机行为为准。
+        pServer->updateConnParams(connInfo.getConnHandle(), 12, 24, 0, 200);
         DualSerial.printf("[BLE] Client connected\n");
     }
 
@@ -382,6 +382,10 @@ bool ble_toggle(void)
 
         // 4. 开始广播
         NimBLEAdvertising *pAdvertising = NimBLEDevice::getAdvertising();
+        // 降低未连接时 BLE 广播占用共存射频的频率；单位为 0.625ms，
+        // 即 100–200ms。扫描连接仍可用，只是发现设备的最坏等待略有增加。
+        pAdvertising->setMinInterval(160);
+        pAdvertising->setMaxInterval(320);
         pAdvertising->setName(_device_name.c_str());
         pAdvertising->addServiceUUID(pHID->getHidService()->getUUID()); // 广播 HID 服务 UUID 确保设备类型识别
         pAdvertising->setAppearance(0x03C4);                            // 设置外观

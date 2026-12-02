@@ -12,6 +12,32 @@
 #include <FastLED.h>
 #include <string.h>
 
+namespace
+{
+    // BLE started automatically for a modal HID mode is released when that
+    // mode exits. BLE enabled manually with the `ble` command remains enabled.
+    bool s_ble_started_for_hid_mode = false;
+
+    void ensure_ble_for_hid_mode()
+    {
+        if (!ble_is_enabled())
+        {
+            ble_toggle();
+            s_ble_started_for_hid_mode = ble_is_enabled();
+        }
+    }
+
+    void release_ble_for_hid_mode()
+    {
+        if (!s_ble_started_for_hid_mode)
+            return;
+
+        s_ble_started_for_hid_mode = false;
+        if (ble_is_enabled())
+            ble_toggle();
+    }
+}
+
 // ============================================================================
 // 键盘
 // ============================================================================
@@ -172,6 +198,7 @@ void APP_ble_mouse_mode_enter(void)
     if (mouse_mode)
         return;
 
+    ensure_ble_for_hid_mode();
     mouse_mode = true;
     APP_Lumos_on(CRGB::Blue); // Blue indicates mouse mode.
     DualSerial.println("[APP] Mouse mode enabled");
@@ -187,6 +214,7 @@ void APP_ble_mouse_mode_exit(void)
     APP_Lumos_off();
     DualSerial.println("[APP] Mouse mode disabled");
     EventBus::publish(EVENT_IMU_SET_MUX, 2);
+    release_ble_for_hid_mode();
 }
 
 bool APP_ble_mouse_in_mode(void)
@@ -253,11 +281,13 @@ namespace
 
 } // namespace
 
-void APP_ble_volume_mode_enter(void)
+static void volume_mode_enter_internal(bool require_ble)
 {
     if (volume_mode)
         return;
 
+    if (require_ble)
+        ensure_ble_for_hid_mode();
     volume_mode = true;
     volume_last_step_ms = millis();
     APP_Lumos_on(CRGB::Red); // Red indicates volume mode.
@@ -265,9 +295,14 @@ void APP_ble_volume_mode_enter(void)
     EventBus::publish(EVENT_IMU_SET_MUX, 4);
 }
 
+void APP_ble_volume_mode_enter(void)
+{
+    volume_mode_enter_internal(true);
+}
+
 void APP_ble_volume_mode_enter_mqtt_only(void)
 {
-    APP_ble_volume_mode_enter();
+    volume_mode_enter_internal(false);
     volume_ble_muted = true;
     DualSerial.println("[APP] Volume mode (MQTT only, BLE HID muted)");
 }
@@ -282,6 +317,7 @@ void APP_ble_volume_mode_exit(void)
     APP_Lumos_off();
     DualSerial.println("[APP] Volume mode disabled");
     EventBus::publish(EVENT_IMU_SET_MUX, 2);
+    release_ble_for_hid_mode();
 }
 
 bool APP_ble_volume_toggle(void)

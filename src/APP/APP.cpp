@@ -3,7 +3,6 @@
 #include "APP_BLE_HID.h"
 #include "APP_HomeAssistant.h"
 #include "APP_EspNow.h"
-#include "APP_POV.h"
 #include "GestureBinding.h"
 #include "OPT_WandHeater.h"
 #include "Service/DualPrint.h"
@@ -16,6 +15,9 @@ QueueHandle_t app_queue = NULL;
 
 namespace
 {
+    // 记录进入音量模式的手势。模式中的同一手势再次识别时直接退出，
+    // 不重新执行绑定动作（volume 绑定本身是“进入”而不是 toggle）。
+    int32_t s_volume_entry_gesture = -1;
 
     // 退出所有已激活的模态，回到手势识别（mux 2）。
     // 按键单击和 `mode off` 共用这一份实现，避免两处状态判断漂移。
@@ -31,11 +33,7 @@ namespace
         if (APP_ble_volume_in_mode())
         {
             APP_ble_volume_mode_exit();
-            any = true;
-        }
-        if (APP_POV_in_mode())
-        {
-            APP_POV_mode_exit();
+            s_volume_entry_gesture = -1;
             any = true;
         }
 
@@ -50,7 +48,6 @@ namespace
         DualSerial.println("  mode volume     - Enter volume knob mode (BLE + MQTT)");
         DualSerial.println("  mode mqtt       - Enter volume knob mode (MQTT only, BLE HID muted)");
         DualSerial.println("  mode mouse      - Enter mouse mode");
-        DualSerial.println("  mode pov        - Enter POV mode");
     }
 
     void print_active_modes(void)
@@ -66,11 +63,6 @@ namespace
         {
             DualSerial.printf("  volume : on%s\n",
                               APP_ble_volume_ble_muted() ? " (MQTT only)" : "");
-            any = true;
-        }
-        if (APP_POV_in_mode())
-        {
-            DualSerial.println("  pov    : on");
             any = true;
         }
 
@@ -91,7 +83,39 @@ static void app_task(void *pvParameters)
             switch (event.id)
             {
             case EVENT_GESTURE_DETECTED:
-                APP_binding_execute(event.param1.i32);
+                if (APP_ble_volume_in_mode())
+                {
+                    // 同一入口手势可退出；如果模型在重复动作中将它
+                    // 分类到另一个同样绑定 volume/ble_knob 的 ID，也允许退出。
+                    const bool is_volume_gesture =
+                        APP_binding_is_volume_mode_gesture(event.param1.i32);
+                    DualSerial.printf("[APP] Gesture %ld while volume active (entry %ld, volume-map %d)\n",
+                                      (long)event.param1.i32,
+                                      (long)s_volume_entry_gesture,
+                                      is_volume_gesture ? 1 : 0);
+                    if ((s_volume_entry_gesture >= 0 &&
+                         event.param1.i32 == s_volume_entry_gesture) ||
+                        is_volume_gesture)
+                    {
+                        DualSerial.printf("[APP] Volume exit gesture %ld\n",
+                                          (long)event.param1.i32);
+                        APP_ble_volume_mode_exit();
+                        s_volume_entry_gesture = -1;
+                    }
+                }
+                else
+                {
+                    bool starts_volume =
+                        APP_binding_is_volume_mode_gesture(event.param1.i32);
+                    APP_binding_execute(event.param1.i32);
+                    s_volume_entry_gesture =
+                        starts_volume && APP_ble_volume_in_mode()
+                            ? event.param1.i32
+                            : -1;
+                    if (s_volume_entry_gesture >= 0)
+                        DualSerial.printf("[APP] Volume entry gesture %ld\n",
+                                          (long)s_volume_entry_gesture);
+                }
                 break;
 
             case EVENT_BTN_SHORT_PRESS:
@@ -103,7 +127,7 @@ static void app_task(void *pvParameters)
                 break;
 
             case EVENT_IMU_DATA_UPDATED:
-                // 数据语义由各模式的 mux 决定：3=角速度 / 4=修正角度 / 5=线性加速度
+                // 数据语义由各模式的 mux 决定：3=角速度 / 4=修正角度
                 if (APP_ble_mouse_in_mode())
                 {
                     APP_ble_mouse_move(event.param1.f32, event.param2.f32);
@@ -112,11 +136,6 @@ static void app_task(void *pvParameters)
                 {
                     APP_ble_volume_knob(event.param1.f32);
                 }
-                if (APP_POV_in_mode())
-                {
-                    // 剔除重力后的 X-Z 平面线性加速度 (单位 g)，挥动超阈值即触发光绘
-                    APP_POV_on_imu_data(event.param1.f32, event.param2.f32);
-                }
                 break;
 
             case EVENT_VOLUME_STEP:
@@ -124,12 +143,6 @@ static void app_task(void *pvParameters)
                 // BLE 未连接时 ble_consumer_send 自己失败返回，不影响 MQTT 通道。
                 APP_ble_volume_apply_steps(event.param1.i32);
                 APP_HomeAssistant_volume_feed(event.param1.i32, event.param2.f32);
-                break;
-
-            case EVENT_POV_SET:
-                // 参数设置事件：修改下一次光绘触发时的图案/方向
-                // param1: 图案索引, param2: reverse (0/1)
-                APP_POV_set_params((uint8_t)event.param1.i32, event.param2.i32 != 0);
                 break;
 
             case EVENT_MAP_CHANGED:
@@ -151,7 +164,6 @@ void APP_init()
     EventBus::subscribe(EVENT_BTN_SHORT_PRESS, app_queue);
     EventBus::subscribe(EVENT_IMU_DATA_UPDATED, app_queue);
     EventBus::subscribe(EVENT_VOLUME_STEP, app_queue);
-    EventBus::subscribe(EVENT_POV_SET, app_queue);
     EventBus::subscribe(EVENT_MAP_CHANGED, app_queue);
 
     APP_espnow_init();
@@ -204,6 +216,7 @@ void APP_mode_console(const char *args)
     if (strcmp(word, "volume") == 0)
     {
         exit_all_modes();
+        s_volume_entry_gesture = -1;
         APP_ble_volume_mode_enter();
         return;
     }
@@ -211,6 +224,7 @@ void APP_mode_console(const char *args)
     if (strcmp(word, "mqtt") == 0)
     {
         exit_all_modes();
+        s_volume_entry_gesture = -1;
         APP_ble_volume_mode_enter_mqtt_only();
         return;
     }
@@ -219,13 +233,6 @@ void APP_mode_console(const char *args)
     {
         exit_all_modes();
         APP_ble_mouse_mode_enter();
-        return;
-    }
-
-    if (strcmp(word, "pov") == 0)
-    {
-        exit_all_modes();
-        APP_POV_mode_enter();
         return;
     }
 

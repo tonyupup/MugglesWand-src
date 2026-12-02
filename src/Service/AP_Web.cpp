@@ -114,7 +114,7 @@ main{flex:1;display:flex;flex-direction:column;padding:12px;gap:12px;max-width:1
 .btn-row button.teal{background:var(--teal);border-color:var(--teal);color:#fff}
 .btn-row button.rose{background:var(--rose);border-color:var(--rose);color:#fff}
 .btn-row input{flex:1;background:var(--bg);border:1px solid var(--border);color:var(--text);padding:8px 12px;border-radius:6px;font-size:13px;min-width:0}
-/* 控制分组：手势 / POV */
+/* 控制分组：手势 */
 .ctrl-group{display:flex;align-items:center;gap:4px;flex:1;min-width:0;background:var(--accent);border:1px solid var(--border);border-radius:6px;padding:2px 5px}
 .ctrl-group input{flex:1 1 60px;min-width:36px;height:32px;padding:4px 10px}
 .ctrl-group button{flex:1 1 auto;white-space:nowrap;height:32px;min-height:0;padding:0 12px}
@@ -270,7 +270,7 @@ main{flex:1;display:flex;flex-direction:column;padding:12px;gap:12px;max-width:1
           <button onclick="sendCmd('shutdown')" class="danger">关机</button>
         </div>
         <div class="btn-row">
-          <button onclick="sendCmd('ota');setTimeout(function(){window.open('http://192.168.4.1/update','_blank')},500)" class="accent">OTA</button>
+          <button onclick="startOta()" class="accent">OTA</button>
           <button onclick="sendCmd('ble')" class="blue">BLE</button>
           <button onclick="sendCmd('ap')" class="green">AP</button>
           <button onclick="sendCmd('wifi')" class="green">WiFi</button>
@@ -285,11 +285,6 @@ main{flex:1;display:flex;flex-direction:column;padding:12px;gap:12px;max-width:1
           <div class="ctrl-group">
             <input type="number" id="gesture-id" placeholder="手势 ID" min="0">
             <button onclick="sendGesture()" class="purple">触发手势</button>
-          </div>
-          <div class="ctrl-group">
-            <input type="number" id="pov-id" placeholder="图案 ID" min="0">
-            <label class="switch" title="reverse"><input type="checkbox" id="pov-rev"><span class="rocker"><span class="rocker-dir">反向</span></span></label>
-            <button onclick="sendPov()" class="rose">POV</button>
           </div>
         </div>
         <div class="btn-row">
@@ -349,8 +344,8 @@ var lastSeen=0;
 var lastPing=0;
 var hiddenAt=document.hidden?Date.now():0;
 var HEARTBEAT_MS=1000;          // 应用层心跳周期
-var HEARTBEAT_TIMEOUT_MS=4000;  // 超过该时间没收到任何数据，判定链路已死
-var CONNECT_TIMEOUT_MS=4000;    // WebSocket 握手超时
+var HEARTBEAT_TIMEOUT_MS=15000; // 给浏览器后台节流和 WiFi 短时排队留出余量
+var CONNECT_TIMEOUT_MS=10000;   // STA 初次连接/重连时允许较慢的 WebSocket 握手
 var RECONNECT_DELAY_MS=1000;    // 固定重连间隔，避免退避导致恢复快慢不定
 var LINK_RTT_WINDOW=4;          // 取最近 N 次心跳 RTT 的平均值
 var LINK_BAD_RTT_MS=150;        // 最近几次心跳平均 RTT 超过该值，判定信号弱
@@ -606,17 +601,33 @@ function sendCmd(cmd,keepWhitespace){
   ws.send(cmd);
   return true;
 }
+function startOta(){
+  var otaTab=window.open('about:blank','_blank');
+  // Ask the device for its OTA host before sending the command, because this
+  // dashboard may itself have been opened through 192.168.4.1 while STA works.
+  fetch('/ota-target',{cache:'no-store'}).then(function(response){
+    if(!response.ok)throw new Error('HTTP '+response.status);
+    return response.text();
+  }).then(function(host){
+    var otaUrl='http://'+host.trim()+':81/update';
+    if(!sendCmd('ota')){
+      if(otaTab)otaTab.close();
+      return;
+    }
+    // OTA command stops this dashboard server; wait for the OTA server bind.
+    setTimeout(function(){
+      if(otaTab)otaTab.location.replace(otaUrl);
+      else window.location.assign(otaUrl);
+    },1200);
+  }).catch(function(error){
+    if(otaTab)otaTab.close();
+    appendLog('[Web] 无法获取 OTA 地址：'+error.message+'\n');
+  });
+}
 function sendGesture(){
   var v=document.getElementById('gesture-id').value.trim();
   if(v!=='')sendCmd('gesture '+v);
 }
-function sendPov(){
-  var v=document.getElementById('pov-id').value.trim();
-  if(v===''){sendCmd('pov');return} // 无参数: 打印图案清单与用法
-  var rev=document.getElementById('pov-rev').checked?1:0;
-  sendCmd('pov '+v+' '+rev);
-}
-
 // ============ 控制面板二级页面：手势绑定 / 参数配置 ============
 // 页面本身不直接读写 NVS：显示内容来自 map list / config list 的终端回显，
 // 每个保存按钮发送对应的 map / config 控制台命令，与手动输入命令完全等价。
@@ -626,7 +637,6 @@ var MAP_APP_INFO=[
   {value:'',label:'— 未绑定 —',param:false},
   {value:'espnow',label:'espnow（ESP-NOW 信号）',param:true,placeholder:'信号值，如 0x02'},
   {value:'lumos',label:'lumos（荧光闪烁）',param:false},
-  {value:'pov',label:'pov（光绘模式）',param:false},
   {value:'ble_keyboard',label:'ble_keyboard（BLE 键盘宏）',param:true,placeholder:'按键序列，如 [win+r],c,m,d,enter 或 [cmd+space] ; Mac 键名用 cmd/option，具体语法查看文档'},
   {value:'ble_mouse',label:'ble_mouse（BLE 鼠标模式）',param:false},
   {value:'ble_knob',label:'ble_knob（BLE 音量旋钮模式）',param:false},
@@ -1697,6 +1707,15 @@ static void onWsEvent(AsyncWebSocket *server, AsyncWebSocketClient *client,
       {
         if (len >= 5 && memcmp(data + 1, WS_CTRL_PING, 4) == 0)
         {
+          // 低频日志用于区分浏览器未发心跳与设备端未收到心跳，避免串口刷屏。
+          static uint8_t heartbeat_log_count = 0;
+          if (++heartbeat_log_count >= 15)
+          {
+            heartbeat_log_count = 0;
+            DualSerial.printf("[Web] WS heartbeat received from client #%u\n",
+                              client->id());
+          }
+
           // 回显 ":<seq>:<ts>" 供浏览器计算 RTT，并追加设备状态：
           // :<蓝牙0/1/2>:<ESP-NOW 0/1>:<电量%>:<电压mV>:<是否充电>:<AP 0/1>:<WiFi 0/1/2>
           // AP/WiFi 追加在末尾，旧页面只读前 8 段，固件更新后可继续工作
@@ -1768,6 +1787,15 @@ void ap_web_start(void)
                        request->beginResponse_P(200, "text/html; charset=utf-8", WEB_PAGE);
                    response->addHeader("Cache-Control", "no-store");
                    request->send(response); });
+
+    // STA IP must be discoverable even when the dashboard was opened through
+    // the device SoftAP address. This request completes before OTA stops us.
+    webServer.on("/ota-target", HTTP_GET, [](AsyncWebServerRequest *request)
+                 {
+                   const IPAddress target = network_is_sta_connected()
+                                                ? WiFi.localIP()
+                                                : WiFi.softAPIP();
+                   request->send(200, "text/plain", target.toString()); });
 
     webRoutesSet = true;
   }

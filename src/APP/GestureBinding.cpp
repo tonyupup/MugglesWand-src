@@ -4,7 +4,6 @@
 #include "APP_EspNow.h"
 #include "APP_HomeAssistant.h"
 #include "APP_Lumos.h"
-#include "APP_POV.h"
 #include "Model/gesture_inference.h"
 #include "Service/DualPrint.h"
 #include "Service/EventBus.h"
@@ -151,13 +150,11 @@ namespace
         set_default_binding(bindings, count, 9, "ble_knob");
         set_default_binding(bindings, count, 10, "ble_keyboard", "[win+x](,200),[alt+u],[alt+s]");
         set_default_binding(bindings, count, 11, "ble_keyboard", "playpause");
-        set_default_binding(bindings, count, 12, "pov");
     }
 
     const AppHandler kAppHandlers[] = {
         {"espnow", APP_espnow_validate, APP_espnow_execute, false},
         {"lumos", validate_blank, APP_Lumos_execute, true},
-        {"pov", validate_blank, APP_POV_execute, true},
         {"ble_keyboard", APP_ble_keyboard_validate, APP_ble_keyboard_execute, false},
         {"ble_mouse", validate_blank, APP_ble_mouse_execute, true},
         {"ble_knob", validate_blank, APP_ble_knob_execute, true},
@@ -382,7 +379,7 @@ namespace
         DualSerial.println("  map bind <gesture> <app> [parameter]");
         DualSerial.println("  map clear <gesture>");
         DualSerial.println("  map reset");
-        DualSerial.println("apps: espnow, lumos, pov, ble_keyboard, ble_mouse, ble_knob, volume, ha");
+        DualSerial.println("apps: espnow, lumos, ble_keyboard, ble_mouse, ble_knob, volume, ha");
     }
 
     void print_map_list()
@@ -672,7 +669,23 @@ void APP_binding_init(void)
 
     if (result == LoadResult::Valid)
     {
+        bool removed_pov_binding = false;
+        for (size_t i = 0; i < loaded.count(); ++i)
+        {
+            if (strcmp(loaded.data()[i].app, "pov") == 0)
+            {
+                memset(&loaded.data()[i], 0, sizeof(GestureBinding));
+                removed_pov_binding = true;
+            }
+        }
         replace_bindings(loaded.data());
+        if (removed_pov_binding)
+        {
+            if (save_to_nvs(loaded.data(), loaded.count()))
+                DualSerial.println("[Map] Removed obsolete POV gesture bindings");
+            else
+                DualSerial.println("[Map] Warning: failed to save POV binding cleanup");
+        }
         DualSerial.printf("[Map] Loaded gesture mappings (%u classes)\n",
                           (unsigned)s_binding_count);
         return;
@@ -732,6 +745,23 @@ void APP_binding_execute(int32_t gesture)
     }
 
     handler->execute(binding.parameter);
+}
+
+bool APP_binding_is_volume_mode_gesture(int32_t gesture)
+{
+    if (gesture < 0 || (size_t)gesture >= s_binding_count ||
+        s_bindings == nullptr)
+        return false;
+
+    GestureBinding binding;
+    if (s_binding_mutex != nullptr)
+        xSemaphoreTake(s_binding_mutex, portMAX_DELAY);
+    copy_binding(binding, s_bindings[gesture]);
+    if (s_binding_mutex != nullptr)
+        xSemaphoreGive(s_binding_mutex);
+
+    return strcmp(binding.app, "ble_knob") == 0 ||
+           strcmp(binding.app, "volume") == 0;
 }
 
 size_t APP_binding_count(void)

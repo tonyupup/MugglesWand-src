@@ -11,10 +11,9 @@
 #include "DualPrint.h"
 #include "EventBus.h"
 #include "APP/GestureBinding.h"
-#include "APP/APP.h" // mode 命令：查询/切换鼠标、音量、POV 等模态
+#include "APP/APP.h" // mode 命令：查询/切换鼠标、音量等模态
 #include "APP/APP_EspNow.h"
 #include "APP/APP_HomeAssistant.h"
-#include "APP/APP_POV.h" // pov 命令的图案清单由 APP 层输出
 
 #include <ctype.h>
 
@@ -44,13 +43,12 @@ static void console_print_help()
     DualSerial.println("ap             - Toggle AP service on/off");
     DualSerial.println("wifi           - Toggle WiFi STA service on/off");
     DualSerial.println("espnow         - Toggle ESP-NOW service on/off");
-    DualSerial.println("ble            - Toggle BLE service on/off");
+    DualSerial.println("ble            - Toggle BLE service (keyboard macros need BLE on)");
     DualSerial.println("inference      - Switch IMU to inference mode (push data to gesture buffer)");
     DualSerial.println("imu            - Switch IMU to real-time output mode (send data via AP&UART)");
     DualSerial.println("stop           - Stop IMU task and cut off data output");
     DualSerial.println("gesture <id>   - Simulate gesture detection event with specified ID");
-    DualSerial.println("pov [id] [rev] - Set POV pattern params (type 'pov' for usage)");
-    DualSerial.println("mode           - Show/switch modes (mouse, volume, pov; 'mode off' exits all)");
+    DualSerial.println("mode           - Show/switch modes (mouse, volume; 'mode off' exits all)");
     DualSerial.println("map            - Configure gesture mappings (type 'map' for usage)");
     DualSerial.println("config         - Configure AP/BLE/WiFi/MQTT (type 'config' for usage)");
     DualSerial.println("ha             - Show Home Assistant/MQTT status");
@@ -212,26 +210,6 @@ static void console_parse(char *cmd)
         {
             DualSerial.println("Error: gesture command requires an ID argument");
         }
-    }
-
-    else if (!strcmp(token, "pov"))
-    {
-        // 无参数: 由 APP 层打印图案清单与用法
-        token = strtok(NULL, " \r\n");
-        if (token == NULL)
-        {
-            APP_POV_list();
-            DualSerial.println("Usage: pov <index> [reverse 0/1]");
-            DualSerial.println("Note: this command sets params for next trigger");
-            return;
-        }
-
-        // 索引越界检查与钳制由 APP 层 (APP_POV_set_params) 完成
-        arg1 = atoi(token);
-        token = strtok(NULL, " \r\n");
-        arg2 = (token != NULL) ? atoi(token) : 0; // reverse, 默认 0
-
-        EventBus::publish(EVENT_POV_SET, arg1, arg2);
     }
 
     else if (!strcmp(token, "help"))

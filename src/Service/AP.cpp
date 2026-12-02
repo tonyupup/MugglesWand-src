@@ -135,7 +135,6 @@ static void sta_retry_resume(void)
     if (WiFi.status() != WL_CONNECTED)
     {
         DualSerial.printf("[Net] Resuming STA connection to \"%s\"\n", s_sta_ssid);
-        s_sta_config_uses_cached_channel = false;
         s_cached_failures = 0;
         WiFi.begin(s_sta_ssid, s_sta_pass);
     }
@@ -557,7 +556,6 @@ void network_init(void)
     s_network_suspended = true;
     s_sta_configured = device_config_has_wifi();
     s_sta_enabled = s_sta_configured;
-    s_got_ip_since_begin = false;
     s_cached_failures = 0;
     // 开机时驱动可能残留上次的 AP/STA 配置（WiFi.persistent(false) 只关持久化，
     // 不清当前模式）。以驱动真实模式为准，避免 update_rf_state() 的幂等判断
@@ -642,7 +640,6 @@ void network_handle_sta_got_ip(int32_t channel)
     DualSerial.printf("[Net] WiFi connected: \"%s\", IP %s, ch %d, RSSI %d dBm\n",
                       s_sta_ssid, ip, ch, (int)WiFi.RSSI());
 
-    s_got_ip_since_begin = true;
     s_cached_failures = 0;
 
     // 记录本次实际连接的信道，供下次开机从该信道开始扫描。
@@ -758,7 +755,7 @@ void network_suspend(void)
     WiFi.softAPdisconnect(true);
 
     // BLE 运行期间不能把射频拆到 WIFI_OFF（共存状态机会崩，设备重启）。
-    // 断开 STA + 停 softAP 已经释放了所有链路，OTA 的 WebServer 只需要
+    // 断开 STA + 停 softAP 已经释放了所有链路，OTA 的 AsyncWebServer 只需要
     // 在 AP 模式下工作，这里改用 WIFI_AP 而不是 WIFI_OFF。
     if (s_rf_locked)
     {
@@ -795,7 +792,6 @@ void network_resume(void)
     // 恢复配置驱动的运行状态：STA 跟随配置，AP 只在没有 WiFi 配置时打开
     s_sta_enabled = s_sta_configured;
     s_sta_retry_paused = false;
-    s_got_ip_since_begin = false;
     s_cached_failures = 0;
     s_ap_enabled = !s_sta_configured;
     s_ap_started = false;
@@ -830,7 +826,6 @@ void network_resume(void)
         WiFi.setHostname(s_mdns_hostname);
 
         s_sta_begin_called = true;
-        s_sta_config_uses_cached_channel = false;
 
         DualSerial.printf("[Net] Network resumed, connecting to \"%s\" (full scan)\n",
                           s_sta_ssid);
@@ -860,8 +855,7 @@ bool network_is_suspended(void)
 }
 
 // ==================== OTA 的 STA 方式支持 ====================
-// OTA 需要独占 80 端口（它用同步 WebServer，与 AsyncWebServer 冲突），
-// 但只要 STA 链路还在，就完全可以在局域网内升级，不必把设备切成热点。
+// STA 模式 OTA 使用独立的 81 端口，控制台 80 端口和 STA 链路继续工作。
 
 // OTA 开始前 AP 侧的软热点状态，结束后原样恢复
 static bool s_ota_prev_ap_enabled = false;
@@ -881,17 +875,8 @@ bool network_ota_prepare(void)
         return false;
     }
 
-    // 只停服务，不动射频：80 端口让给 OTA 的 WebServer。
-    // SoftAP 如果也开着，它的 AsyncWebServer 会一起被 servers_stop() 带走，
-    // 记下原状态，OTA 结束后由 network_ota_finish() 还原。
+    // 记录 SoftAP 状态；STA OTA 使用 81 端口，不需要停止控制台或射频。
     s_ota_prev_ap_enabled = s_ap_enabled;
-    servers_stop();
-
-    if (s_mdns_started)
-    {
-        MDNS.end();
-        s_mdns_started = false;
-    }
 
     net_unlock();
 
@@ -1037,7 +1022,6 @@ void wifi_toggle(void)
         if (WiFi.getMode() == WIFI_MODE_NULL)
             update_rf_state();
 
-        s_sta_config_uses_cached_channel = false;
         s_cached_failures = 0;
         WiFi.begin(s_sta_ssid, s_sta_pass);
         DualSerial.printf("[Net] WiFi STA enabled: \"%s\"\n", s_sta_ssid);
