@@ -145,10 +145,11 @@ static void OTA_loop(void *param)
 {
     while (1)
     {
-        if (ota_running)
-        {
+        // ElegantOTA schedules its automatic reboot about two seconds after a
+        // successful upload response. Keep servicing that timer after
+        // OTA_release_impl() restores the normal network services.
+        if (ota_routes_registered)
             ElegantOTA.loop();
-        }
         if (ota_release_pending && millis() - ota_release_requested_millis >= 500)
             OTA_release_impl();
         vTaskDelay(10);
@@ -233,6 +234,7 @@ void OTA_begin()
         ota_server.on("/", HTTP_GET, [](AsyncWebServerRequest *request)
                       { request->send(200, "text/plain", "ESP32 OTA Ready\nVisit /update"); });
         ElegantOTA.begin(&ota_server);
+        ElegantOTA.setAutoReboot(true);
         ElegantOTA.onStart(onOTAStart);
         ElegantOTA.onProgress(onOTAProgress);
         ElegantOTA.onEnd(onOTAEnd);
